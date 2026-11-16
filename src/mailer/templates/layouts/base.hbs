@@ -1,0 +1,98 @@
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{{title}}</title>
+    <style>
+      body {
+        font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+        background-color: #f9fafb;
+        margin: 0;
+        padding: 0;
+        color: #111827;
+        -webkit-font-smoothing: antialiased;
+      }
+      .container {
+        margin: 0px auto;
+        background-color: #ffffff;
+        border-radius: 8px;
+        overflow: hidden;
+        box-shadow: 0 4px 6px rgba(0, 0, 0, 0.05);
+      }
+
+      .header {
+        background-color: #f97112;
+        padding: 16px;
+        text-align: center;
+        color: #ffffff;
+      }
+      .header h1 {
+        margin: 0;
+        font-size: 24px;
+        font-weight: bold;
+      }
+
+      .content {
+        padding: 32px;
+        line-height: 1.6;
+      }
+      .content h2 {
+        margin-top: 0;
+        font-size: 20px;
+        color: #1f2937;
+      }
+      .content p {
+        margin-bottom: 16px;
+      }
+
+      .status-box {
+        background-color: #f3f4f6;
+        padding: 16px;
+        border-left: 4px solid #f97112;
+        border-radius: 4px;
+        margin: 24px 0;
+        text-align: center;
+        font-weight: bold;
+        font-size: 18px;
+        color: #1f2937;
+      }
+      .button {
+        display: inline-block;
+        padding: 12px 24px;
+        margin-top: 20px;
+        background-color: #f97112;
+        color: #ffffff !important;
+        text-decoration: none;
+        border-radius: 6px;
+        font-weight: bold;
+      }
+
+      .footer {
+        background-color: #f3f4f6;
+        padding: 16px;
+        text-align: center;
+        font-size: 12px;
+        color: #6b7280;
+        line-height: 1.5;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+
+      <div class="header">
+        <h1>Eventomir {{headerTitle}}</h1>
+      </div>
+
+      <div class="content">
+        {{{body}}}
+      </div>
+
+      <div class="footer">
+        &copy; 2026 Eventomir. Все права защищены.<br />
+        Вы получили это письмо, так как зарегистрированы на нашей платформе.
+      </div>
+
+    </div>
+  </body>
+</html>

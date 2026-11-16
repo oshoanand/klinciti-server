@@ -1,0 +1,45 @@
+{
+  "name": "garbage-disposer",
+  "version": "1.0.0",
+  "description": "Backend for Garbage Disposer",
+  "main": "dist/server.js",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "dev": "tsx watch src/server.ts",
+    "migrate": "tsx src/db/migrate.ts",
+    "migrate:down": "tsx src/db/migrate.ts down"
+  },
+  "dependencies": {
+    "@fastify/cors": "^11.3.0",
+    "@fastify/helmet": "^13.1.0",
+    "@fastify/multipart": "^10.1.0",
+    "@fastify/rate-limit": "^11.2.0",
+    "@paralleldrive/cuid2": "^3.3.0",
+    "@socket.io/redis-adapter": "^8.3.0",
+    "axios": "^1.20.0",
+    "bcryptjs": "^3.0.3",
+    "dotenv": "^17.4.2",
+    "fastify": "^5.11.0",
+    "firebase-admin": "^14.5.0",
+    "handlebars": "^4.7.9",
+    "ioredis": "^5.11.1",
+    "jsonwebtoken": "^9.0.3",
+    "kysely": "^0.29.4",
+    "minio": "^8.0.7",
+    "nodemailer": "^9.0.3",
+    "pg": "^8.22.0",
+    "socket.io": "^4.8.3",
+    "zod": "^4.6.1"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/minio": "^7.1.0",
+    "@types/nodemailer": "^8.0.1",
+    "@types/pg": "^8.20.3",
+    "tsx": "^4.19.2",
+    "typescript": "^5.4.5"
+  }
+}

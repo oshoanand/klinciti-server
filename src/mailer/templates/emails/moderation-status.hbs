@@ -1,0 +1,13 @@
+<p>Здравствуйте, <strong>{{name}}</strong>!</p>
+
+<p>Администратор рассмотрел ваш профиль. Текущий статус:</p>
+
+<div class="status-box">{{status_text}}</div>
+
+<p>{{message_text}}</p>
+
+{{#if link}}
+  <div style="text-align: center">
+    <a href="{{link}}" class="button">Перейти в профиль</a>
+  </div>
+{{/if}}
