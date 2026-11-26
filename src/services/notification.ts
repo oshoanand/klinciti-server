@@ -1,6 +1,11 @@
+import { randomUUID } from "crypto";
 import { db } from "../db/index.js";
+import type { Json, NotificationType, TargetType } from "../db/types.js";
 import { messaging } from "../libs/firebase.js";
+import { redis } from "../libs/redis.js";
 import { getIO, sendSystemNotification } from "../libs/socket.js";
+
+export type { NotificationType };
 
 // ==========================================
 // TYPE DEFINITIONS
@@ -9,30 +14,59 @@ export interface NotifyUserProps {
   userId: string;
   title: string;
   body: string;
-  type: string; // e.g., 'INFO', 'SYSTEM', 'ALERT'
-  data?: Record<string, any>;
+  type: NotificationType;
+  data?: Record<string, unknown>;
   saveToDb?: boolean;
+  /** Optional idempotency key (e.g. `comm_due:${workerId}:2026-11-23`) */
+  dedupeKey?: string;
+  /** Deduplication window in seconds (default: 24 hours) */
+  dedupeTtlSec?: number;
+  /** Override Android notification channel if needed */
+  channelId?: string;
 }
 
 export interface NotifyAdminsProps {
   title: string;
   body: string;
-  type?: string;
-  data?: Record<string, any>;
+  type?: NotificationType;
+  data?: Record<string, unknown>;
   saveToDb?: boolean;
+  includeSupport?: boolean;
+  /** Optional idempotency prefix; scoped per admin automatically */
+  dedupeKeyPrefix?: string;
+  dedupeTtlSec?: number;
+}
+
+// ==========================================
+// HELPERS
+// ==========================================
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function getFirebaseErrorCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+function toSafeJson(data: Record<string, unknown>): Json {
+  const serialized = JSON.stringify(data, (_key, value: unknown) =>
+    typeof value === "bigint" ? value.toString() : value,
+  );
+  return (serialized ? JSON.parse(serialized) : {}) as Json;
 }
 
 /**
- * Helper to normalize a phone number into a Firebase Topic.
+ * Normalizes a phone number into a Firebase Topic.
  * Converts "+79898989898" or "8 (989) 898-98-98" -> "user_9898989898"
  */
 export const getUserTopic = (phone: string | null): string | null => {
   if (!phone) return null;
 
-  // Strip all non-numeric characters
   const digits = phone.replace(/\D/g, "");
-
-  // Standard mobile format (11 digits starting with 7 or 8)
   if (
     digits.length === 11 &&
     (digits.startsWith("7") || digits.startsWith("8"))
@@ -43,24 +77,52 @@ export const getUserTopic = (phone: string | null): string | null => {
   return digits.length > 0 ? `user_${digits}` : null;
 };
 
-/**
- * Helper to ensure Firebase Data payload contains ONLY strings.
- */
 const stringifyDataPayload = (
-  data: Record<string, any>,
+  data: Record<string, unknown>,
 ): Record<string, string> => {
   const result: Record<string, string> = {};
   for (const [key, value] of Object.entries(data)) {
     if (value !== undefined && value !== null) {
-      result[key] = typeof value === "string" ? value : JSON.stringify(value);
+      result[key] =
+        typeof value === "string"
+          ? value
+          : typeof value === "bigint"
+            ? value.toString()
+            : JSON.stringify(value);
     }
   }
   return result;
 };
 
+async function acquireDedupeLock(
+  dedupeKey: string,
+  ttlSec: number,
+): Promise<boolean> {
+  try {
+    const res = await redis.set(
+      `notif:dedupe:${dedupeKey}`,
+      "1",
+      "EX",
+      ttlSec,
+      "NX",
+    );
+    return res === "OK";
+  } catch (err: unknown) {
+    // Fail open if Redis is briefly unavailable so critical alerts still send
+    console.warn("⚠️ Notification dedupe check skipped:", getErrorMessage(err));
+    return true;
+  }
+}
+
+// ==========================================
+// MASTER DISPATCHERS
+// ==========================================
+
 /**
- * Master Dispatcher for all User Notifications
- * Dispatches to Database, Socket.io (real-time), and Firebase Cloud Messaging (Push)
+ * Dispatches a single deduplicated notification across:
+ * 1. PostgreSQL (`notifications`)
+ * 2. Socket.io (real-time foreground delivery)
+ * 3. Firebase Cloud Messaging (Direct Token -> Topic fallback)
  */
 export const notifyUser = async ({
   userId,
@@ -69,38 +131,35 @@ export const notifyUser = async ({
   type,
   data = {},
   saveToDb = true,
+  dedupeKey,
+  dedupeTtlSec = 86_400,
+  channelId = "klinciti_high_priority",
 }: NotifyUserProps): Promise<boolean> => {
-  const target: string = userId;
-  let currentTargetType = "token";
+  const target = userId;
+  let currentTargetType: TargetType = "token";
+
+  if (dedupeKey) {
+    const acquired = await acquireDedupeLock(dedupeKey, dedupeTtlSec);
+    if (!acquired) return true; // Already dispatched within window
+  }
+
+  const notificationId =
+    typeof data.notificationId === "string" && data.notificationId.length > 0
+      ? data.notificationId
+      : randomUUID();
+
+  const enrichedData: Record<string, unknown> = {
+    ...data,
+    type,
+    notificationId,
+  };
+
+  const linkUrl =
+    typeof enrichedData.url === "string" ? enrichedData.url : null;
 
   try {
-    // 1. Save to Database (In-App Notification Bell)
-    if (saveToDb) {
-      await (db as any)
-        .insertInto("notifications")
-        .values({
-          user_id: userId,
-          title,
-          message: body,
-          type,
-          data: data ? data : null,
-          link: data?.url || null,
-        })
-        .execute();
-    }
-
-    // 2. Emit Real-Time Socket Event (Instant delivery for active users)
-    try {
-      const io = getIO();
-      if (io) {
-        sendSystemNotification(io, userId, type, body, { title, ...data });
-      }
-    } catch (socketError: any) {
-      console.warn("⚠️ Socket.io notification skipped:", socketError.message);
-    }
-
-    // 3. Fetch user details for Push Notifications
-    const user = await (db as any)
+    // 1. Fetch user first so we never write/emit for a non-existent user
+    const user = await db
       .selectFrom("users")
       .where("id", "=", userId)
       .select(["mobile", "fcm_token"])
@@ -108,11 +167,47 @@ export const notifyUser = async ({
 
     if (!user) return false;
 
-    // 4. Format FCM payload
-    let fcmResponseId: string | null = null;
-    const fcmData = stringifyDataPayload({ url: data?.url || "/", ...data });
+    // 2. Save to Database (In-App Notification Bell)
+    if (saveToDb) {
+      await db
+        .insertInto("notifications")
+        .values({
+          id: notificationId,
+          user_id: userId,
+          title,
+          message: body,
+          type,
+          data: toSafeJson(enrichedData),
+          link: linkUrl,
+        })
+        .onConflict((oc) => oc.column("id").doNothing())
+        .execute();
+    }
 
-    // Base FCM config ensuring Android Channel triggers Heads-up Display
+    // 3. Emit Real-Time Socket Event (with shared notificationId + title)
+    try {
+      const io = getIO();
+      sendSystemNotification(io, userId, type, body, {
+        id: notificationId,
+        notificationId,
+        title,
+        ...enrichedData,
+      });
+    } catch (socketError: unknown) {
+      console.warn(
+        "⚠️ Socket.io notification skipped:",
+        getErrorMessage(socketError),
+      );
+    }
+
+    // 4. Format FCM payload (now always carries `type` and `notificationId`)
+    let fcmResponseId: string | null = null;
+    let lastFcmError: string | null = null;
+
+    const fcmData = stringifyDataPayload({
+      url: linkUrl ?? "/",
+      ...enrichedData,
+    });
 
     const baseFcmConfig = {
       notification: { title, body },
@@ -120,45 +215,46 @@ export const notifyUser = async ({
       android: {
         priority: "high" as const,
         notification: {
-          channelId: "klinciti_high_priority",
+          channelId,
           sound: "default",
           defaultSound: true,
           defaultVibrateTimings: true,
         },
       },
       apns: {
-        payload: { aps: { sound: "default" } },
+        payload: { aps: { sound: "default", badge: 1 } },
       },
     };
 
-    // 5. Delivery Strategy: Prioritize Token, Fallback to Topic
+    // 5. Delivery Strategy: Prioritize Direct Token, Fallback to Topic
     if (user.fcm_token) {
-      // 🚀 SCENARIO A: Token-Based Delivery (Most reliable)
       currentTargetType = "token";
       try {
         fcmResponseId = await messaging.send({
           ...baseFcmConfig,
           token: user.fcm_token,
         });
-        console.log(`✅ Push delivered directly to user token: ${userId}`);
-      } catch (err: any) {
-        console.error(`❌ Token push failed for user ${userId}:`, err.message);
-        // Cleanup Dead Token if FCM indicates it's no longer valid
+      } catch (err: unknown) {
+        lastFcmError = getErrorMessage(err);
+        console.error(`❌ Token push failed for user ${userId}:`, lastFcmError);
+
+        const errCode = getFirebaseErrorCode(err);
         if (
-          err.code === "messaging/invalid-registration-token" ||
-          err.code === "messaging/registration-token-not-registered"
+          errCode === "messaging/invalid-registration-token" ||
+          errCode === "messaging/registration-token-not-registered" ||
+          errCode === "messaging/mismatched-credential"
         ) {
-          await (db as any)
+          // Only clear if the token hasn't been replaced by a newer login
+          await db
             .updateTable("users")
-            .set({ fcm_token: null })
+            .set({ fcm_token: null, updated_at: new Date() })
             .where("id", "=", userId)
+            .where("fcm_token", "=", user.fcm_token)
             .execute();
-          console.log(`🗑️ Cleaned up expired FCM token for user ${userId}.`);
         }
       }
     }
 
-    // 🔄 SCENARIO B: Fallback to Topic-Based Delivery if Token failed or doesn't exist
     if (!fcmResponseId) {
       const topicName = getUserTopic(user.mobile);
       if (topicName) {
@@ -168,16 +264,16 @@ export const notifyUser = async ({
             ...baseFcmConfig,
             topic: topicName,
           });
-          console.log(`✅ Push delivered to topic: ${topicName}`);
-        } catch (err: any) {
-          console.error(`❌ Topic push failed for ${topicName}:`, err.message);
+        } catch (err: unknown) {
+          lastFcmError = getErrorMessage(err);
+          console.error(`❌ Topic push failed for ${topicName}:`, lastFcmError);
         }
       }
     }
 
-    // 6. Log successful delivery to Notification Logs
+    // 6. Audit Log (records both SUCCESS and FCM-level FAILED deliveries)
     if (fcmResponseId) {
-      await (db as any)
+      await db
         .insertInto("notification_logs")
         .values({
           title,
@@ -186,17 +282,11 @@ export const notifyUser = async ({
           target,
           status: "SUCCESS",
           message_id: fcmResponseId,
+          error_details: null,
         })
         .execute();
-    }
-
-    return true;
-  } catch (error: any) {
-    console.error("❌ Notification Dispatcher Error:", error.message);
-
-    // Log Failure to Database for Admin debugging
-    try {
-      await (db as any)
+    } else if (lastFcmError) {
+      await db
         .insertInto("notification_logs")
         .values({
           title,
@@ -204,10 +294,31 @@ export const notifyUser = async ({
           target_type: currentTargetType,
           target,
           status: "FAILED",
-          error_details: error.message,
+          message_id: null,
+          error_details: lastFcmError,
         })
         .execute();
-    } catch (logError) {
+    }
+
+    return true;
+  } catch (error: unknown) {
+    const errMsg = getErrorMessage(error);
+    console.error("❌ Notification Dispatcher Error:", errMsg);
+
+    try {
+      await db
+        .insertInto("notification_logs")
+        .values({
+          title,
+          body,
+          target_type: currentTargetType,
+          target,
+          status: "FAILED",
+          message_id: null,
+          error_details: errMsg,
+        })
+        .execute();
+    } catch {
       console.error("Failed to write notification error log to DB");
     }
 
@@ -216,8 +327,7 @@ export const notifyUser = async ({
 };
 
 /**
- * Fan-Out Dispatcher: Sends a notification to all System Administrators.
- * Used for high-priority operational alerts (e.g., Worker registrations, Disputes).
+ * Fan-out dispatcher for active System Administrators (and optionally Support).
  */
 export const notifyAdmins = async ({
   title,
@@ -225,41 +335,143 @@ export const notifyAdmins = async ({
   type = "SYSTEM",
   data = {},
   saveToDb = true,
+  includeSupport = true,
+  dedupeKeyPrefix,
+  dedupeTtlSec = 86_400,
 }: NotifyAdminsProps): Promise<boolean> => {
   try {
-    // 1. Fetch all active administrators
-    const admins = await (db as any)
+    const roles = includeSupport
+      ? (["ADMINISTRATOR", "SUPPORT"] as const)
+      : (["ADMINISTRATOR"] as const);
+
+    const admins = await db
       .selectFrom("users")
-      .where("role", "=", "ADMINISTRATOR")
+      .where("role", "in", roles)
       .where("auth_status", "=", "ACTIVE")
       .select(["id"])
       .execute();
 
     if (admins.length === 0) {
-      console.warn("⚠️ No administrators found to notify.");
+      console.warn("⚠️ No active administrators found to notify.");
       return false;
     }
 
-    // 2. Dispatch notifications concurrently
-    const notifyPromises = admins.map((admin: any) =>
-      notifyUser({
-        userId: admin.id,
-        title,
-        body,
-        type,
-        data,
-        saveToDb,
-      }),
+    const results = await Promise.allSettled(
+      admins.map((admin) =>
+        notifyUser({
+          userId: admin.id,
+          title,
+          body,
+          type,
+          data,
+          saveToDb,
+          dedupeKey: dedupeKeyPrefix
+            ? `${dedupeKeyPrefix}:${admin.id}`
+            : undefined,
+          dedupeTtlSec,
+        }),
+      ),
     );
 
-    await Promise.allSettled(notifyPromises);
-
-    console.log(
-      `✅ Admin alert fanned out to ${admins.length} administrators.`,
-    );
-    return true;
-  } catch (error: any) {
-    console.error("❌ Notify Admins Error:", error.message);
+    return results.some((r) => r.status === "fulfilled" && r.value === true);
+  } catch (error: unknown) {
+    console.error("❌ Notify Admins Error:", getErrorMessage(error));
     return false;
   }
+};
+
+// ==========================================
+// COMMISSION DUE & DEBT CAP HELPERS
+// ==========================================
+
+function formatRub(kopeks: number): string {
+  return `${(Math.abs(kopeks) / 100).toFixed(0)} ₽`;
+}
+
+export const notifyWorkerCommissionDue = async (params: {
+  workerId: string;
+  event: "WARNING" | "BLOCKED" | "UNBLOCKED" | "REMINDER";
+  balanceKopeks: number;
+  debtLimitKopeks?: number;
+  dedupeKey: string;
+  type?: NotificationType;
+}): Promise<boolean> => {
+  const debtStr = formatRub(params.balanceKopeks);
+  const limitStr = formatRub(params.debtLimitKopeks ?? -300_000);
+
+  const templates = {
+    WARNING: {
+      title: "Приближается лимит по комиссии",
+      body: `Текущая задолженность ${debtStr} из ${limitStr}. Погасите комиссию, чтобы прием наличных заказов не был приостановлен.`,
+    },
+    BLOCKED: {
+      title: "Прием наличных заказов приостановлен",
+      body: `Долг по комиссии достиг ${debtStr}. Оплатите комиссию или выполните онлайн-заказы для разблокировки.`,
+    },
+    UNBLOCKED: {
+      title: "Доступ к наличным заказам восстановлен",
+      body: "Комиссия зачтена. Вы снова можете принимать заказы с оплатой наличными.",
+    },
+    REMINDER: {
+      title: "Напоминание об оплате комиссии",
+      body: `У вас есть непогашенная комиссия ${debtStr}. Пожалуйста, пополните баланс в ближайшее время.`,
+    },
+  }[params.event];
+
+  return notifyUser({
+    userId: params.workerId,
+    title: templates.title,
+    body: templates.body,
+    type: params.type ?? "SYSTEM",
+    dedupeKey: params.dedupeKey,
+    data: {
+      url: "/wallet",
+      subType: `COMMISSION_${params.event}`,
+      balanceKopeks: params.balanceKopeks,
+    },
+  });
+};
+
+export const notifyAdminsCommissionAlert = async (params: {
+  event: "WORKER_BLOCKED" | "WORKER_OVERDUE" | "CASH_DISPUTE";
+  workerId?: string | null;
+  workerName?: string | null;
+  workerMobile?: string | null;
+  balanceKopeks?: number;
+  jobId?: string;
+  reason?: string;
+  dedupeKeyPrefix: string;
+  type?: NotificationType;
+}): Promise<boolean> => {
+  const workerLabel = `${params.workerName ?? "Исполнитель"} (${params.workerMobile ?? "—"})`;
+  const debtStr = formatRub(params.balanceKopeks ?? 0);
+
+  const templates = {
+    WORKER_BLOCKED: {
+      title: "Исполнитель достиг лимита долга",
+      body: `${workerLabel} заблокирован для наличных заказов. Долг: ${debtStr}.`,
+    },
+    WORKER_OVERDUE: {
+      title: "Просроченная задолженность исполнителя",
+      body: `${workerLabel} не погашает долг ${debtStr} более 48 часов.`,
+    },
+    CASH_DISPUTE: {
+      title: "Спор по оплате наличными",
+      body: `Заказ #${(params.jobId ?? "").slice(0, 8)}: ${params.reason ?? "Требуется проверка"}`,
+    },
+  }[params.event];
+
+  return notifyAdmins({
+    title: templates.title,
+    body: templates.body,
+    type: params.type ?? "SYSTEM",
+    dedupeKeyPrefix: params.dedupeKeyPrefix,
+    data: {
+      url: "/admin/cash-monitor",
+      subType: `ADMIN_${params.event}`,
+      workerId: params.workerId ?? undefined,
+      jobId: params.jobId ?? undefined,
+      balanceKopeks: params.balanceKopeks ?? undefined,
+    },
+  });
 };

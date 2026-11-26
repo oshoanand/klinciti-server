@@ -1,20 +1,24 @@
 import { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
+import crypto from "node:crypto";
 import { z } from "zod";
 import { db } from "../db/index.js";
 import { verifyAuth, AuthenticatedRequest } from "../middlewares/auth.js";
 import { redis } from "../libs/redis.js";
-
+import { exchangeOAuthCode } from "../auth/oauth-providers.js";
 import {
   generateOTP,
   validateIdentifier,
   normalizeIdentifier,
   dispatchOTP,
 } from "../utils/helper.js";
+import { markOAuthCompletedInCache } from "../middlewares/require-completed-oauth.js";
+
+const MAX_OTP_ATTEMPTS = 5;
 
 // ==========================================
-// 2. TYPES & ZOD SCHEMAS
+//  TYPES & ZOD SCHEMAS
 // ==========================================
 
 const IDENTIFIER_ERROR =
@@ -144,6 +148,44 @@ const ResendOtpSchema = z.preprocess(
     context: z.enum(["AUTH", "REGISTER", "RESET"]).default("AUTH"),
   }),
 );
+
+const OAuthExchangeSchema = z.object({
+  provider: z.enum(["YANDEX", "VK", "MAIL_RU"]),
+  code: z.string().min(1),
+  redirectUri: z.string().min(1),
+  codeVerifier: z.string().optional(),
+  deviceId: z.string().optional(),
+  state: z.string().optional(),
+  termsAccepted: z.boolean().optional(),
+});
+
+const RussianMobileSchema = z
+  .string()
+  .trim()
+  .refine((val) => /^(7|8)\d{10}$/.test(val.replace(/[\s\-\(\)\+]/g, "")), {
+    message: "Введите корректный российский номер телефона",
+  });
+
+const SendOAuthPhoneOtpSchema = z.object({
+  mobile: RussianMobileSchema,
+});
+
+const CompleteOAuthSchema = z.object({
+  mobile: RussianMobileSchema.optional(),
+  otp: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, "Код должен состоять из 6 цифр")
+    .optional(),
+  termsAccepted: z.boolean(),
+});
+
+function timingSafeOtpMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 // ==========================================
 // FASTIFY ROUTES
@@ -586,7 +628,6 @@ export default async function authRoutes(fastify: FastifyInstance) {
       }
     },
   );
-
   // --------------------------------------------------------
   // VERIFY OTP (AUTH, REGISTER, RESET)
   // --------------------------------------------------------
@@ -602,15 +643,37 @@ export default async function authRoutes(fastify: FastifyInstance) {
           context === "RESET"
             ? `reset_otp:${normalizedId}`
             : `otp:${normalizedId}`;
+        const attemptsKey = `otp_attempts:${redisKey}`;
+
         const cachedOtp = await redis.get(redisKey);
 
-        if (!cachedOtp || cachedOtp !== otp) {
+        if (!cachedOtp) {
+          return reply
+            .status(400)
+            .send({ error: "Неверный или просроченный код" });
+        }
+
+        if (!timingSafeOtpMatch(cachedOtp, otp)) {
+          const attempts = await redis.incr(attemptsKey);
+          if (attempts === 1) {
+            await redis.expire(attemptsKey, 600);
+          }
+
+          if (attempts >= MAX_OTP_ATTEMPTS) {
+            await redis.del(redisKey, attemptsKey);
+            return reply.status(429).send({
+              error:
+                "Превышено число попыток. Запросите новый код подтверждения.",
+            });
+          }
+
           return reply
             .status(400)
             .send({ error: "Неверный или просроченный код" });
         }
 
         if (context === "RESET") {
+          await redis.del(attemptsKey);
           return reply.status(200).send({ message: "Код подтвержден" });
         }
 
@@ -638,19 +701,17 @@ export default async function authRoutes(fastify: FastifyInstance) {
           return reply.status(404).send({ error: "Пользователь не найден" });
         }
 
-        await redis.del(redisKey);
+        await redis.del(redisKey, attemptsKey);
 
-        const tokenPayload = {
-          id: updatedUser.id,
-          role: updatedUser.role,
-        };
+        const jwtSecret = process.env.JWT_SECRET;
+        if (!jwtSecret && process.env.NODE_ENV === "production") {
+          throw new Error("JWT_SECRET must be set in production");
+        }
 
         const token = jwt.sign(
-          tokenPayload,
-          process.env.JWT_SECRET || "supersecretjwtkey",
-          {
-            expiresIn: "30d",
-          },
+          { id: updatedUser.id, role: updatedUser.role },
+          jwtSecret || "supersecretjwtkey",
+          { expiresIn: "30d" },
         );
 
         return reply.status(200).send({
@@ -722,25 +783,36 @@ export default async function authRoutes(fastify: FastifyInstance) {
           });
         }
 
-        // 3. Generate a 6-digit OTP code
-        const otp = Math.floor(100000 + Math.random() * 900000).toString();
+        // 3. Generate a cryptographically secure 6-digit OTP
+        const otp = generateOTP();
 
-        // Match exact Redis key structure used by /verify-otp
         const redisKey =
           context === "RESET"
             ? `reset_otp:${normalizedId}`
             : `otp:${normalizedId}`;
+        const attemptsKey = `otp_attempts:${redisKey}`;
 
-        // 4. Store OTP (valid for 10 minutes = 600s) and set 50s resend cooldown
+        // 4. Reserve cooldown & store OTP before dispatching (prevents concurrent spam)
         await Promise.all([
           redis.set(redisKey, otp, "EX", 600),
           redis.set(cooldownKey, "1", "EX", 50),
+          redis.del(attemptsKey),
         ]);
 
-        await dispatchOTP(isEmail, normalizedId, otp);
+        try {
+          await dispatchOTP(isEmail, normalizedId, otp);
+        } catch (dispatchError) {
+          // Roll back cooldown & unused OTP if sms-gate.app / email failed
+          await redis.del(cooldownKey, redisKey);
+          throw dispatchError;
+        }
 
         req.log.info(
-          { identifier: normalizedId, context },
+          {
+            identifier: normalizedId,
+            context,
+            channel: isEmail ? "email" : "sms",
+          },
           "OTP resent successfully",
         );
 
@@ -958,6 +1030,491 @@ export default async function authRoutes(fastify: FastifyInstance) {
         }
         req.log.error("Reset Password Error:", error);
         return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
+      }
+    },
+  );
+
+  // --------------------------------------------------------
+  // OAUTH LOGIN / REGISTER (YANDEX ID, VK ID, MAIL.RU)
+  // Uses existing NextAuth-compatible `accounts` table
+  // --------------------------------------------------------
+  fastify.post<{ Body: z.infer<typeof OAuthExchangeSchema> }>(
+    "/oauth/exchange",
+    async (req, reply) => {
+      try {
+        const payload = OAuthExchangeSchema.parse(req.body);
+        const oauth = await exchangeOAuthCode(payload);
+        const nowIso = new Date().toISOString();
+
+        const user = await db.transaction().execute(async (trx) => {
+          // 1. Lookup existing link in `accounts`
+          const existingAccount = await trx
+            .selectFrom("accounts")
+            .select(["id", "user_id", "refresh_token"])
+            .where("provider", "=", oauth.providerKey)
+            .where("provider_account_id", "=", oauth.providerAccountId)
+            .executeTakeFirst();
+
+          let matchedUser = existingAccount
+            ? await trx
+                .selectFrom("users")
+                .selectAll()
+                .where("id", "=", existingAccount.user_id)
+                .where("deleted_at", "is", null)
+                .executeTakeFirst()
+            : undefined;
+
+          // 2. Fallback account linking by verified mobile or email
+          if (!matchedUser && oauth.mobile && oauth.mobileVerified) {
+            matchedUser = await trx
+              .selectFrom("users")
+              .selectAll()
+              .where("mobile", "=", oauth.mobile)
+              .where("deleted_at", "is", null)
+              .executeTakeFirst();
+          }
+
+          if (!matchedUser && oauth.email && oauth.emailVerified) {
+            matchedUser = await trx
+              .selectFrom("users")
+              .selectAll()
+              .where("email", "=", oauth.email)
+              .where("deleted_at", "is", null)
+              .executeTakeFirst();
+          }
+
+          const upsertAccountRow = async (userId: string) => {
+            await trx
+              .insertInto("accounts")
+              .values({
+                user_id: userId,
+                type: oauth.tokens.type,
+                provider: oauth.providerKey,
+                provider_account_id: oauth.providerAccountId,
+                access_token: oauth.tokens.accessToken,
+                refresh_token:
+                  oauth.tokens.refreshToken ??
+                  existingAccount?.refresh_token ??
+                  null,
+                expires_at: oauth.tokens.expiresAt,
+                token_type: oauth.tokens.tokenType,
+                scope: oauth.tokens.scope,
+                id_token: oauth.tokens.idToken,
+                session_state: oauth.tokens.sessionState,
+              })
+              .onConflict((oc) =>
+                oc.columns(["provider", "provider_account_id"]).doUpdateSet({
+                  access_token: oauth.tokens.accessToken,
+                  refresh_token:
+                    oauth.tokens.refreshToken ??
+                    existingAccount?.refresh_token ??
+                    null,
+                  expires_at: oauth.tokens.expiresAt,
+                  token_type: oauth.tokens.tokenType,
+                  scope: oauth.tokens.scope,
+                  id_token: oauth.tokens.idToken,
+                  session_state: oauth.tokens.sessionState,
+                }),
+              )
+              .execute();
+          };
+
+          // 3a. Existing user -> verify role, backfill missing profile fields, upsert `accounts`
+          if (matchedUser) {
+            if (matchedUser.role !== "CUSTOMER") {
+              throw new Error("ROLE_MISMATCH");
+            }
+
+            await upsertAccountRow(matchedUser.id);
+
+            const hasMobile = Boolean(matchedUser.mobile || oauth.mobile);
+            const hasTerms = Boolean(
+              matchedUser.terms_accepted || payload.termsAccepted,
+            );
+
+            return await trx
+              .updateTable("users")
+              .set({
+                email: matchedUser.email ?? oauth.email,
+                mobile: matchedUser.mobile ?? oauth.mobile,
+                name: matchedUser.name ?? oauth.fullName,
+                image: matchedUser.image ?? oauth.avatarUrl,
+                email_verified:
+                  matchedUser.email_verified ??
+                  (oauth.emailVerified ? nowIso : null),
+                mobile_verified:
+                  matchedUser.mobile_verified ??
+                  (oauth.mobileVerified ? nowIso : null),
+                terms_accepted: hasTerms,
+                oauth_completed:
+                  matchedUser.oauth_completed || (hasMobile && hasTerms),
+                auth_status: "ACTIVE",
+                updated_at: nowIso,
+              })
+              .where("id", "=", matchedUser.id)
+              .returningAll()
+              .executeTakeFirstOrThrow();
+          }
+
+          // 3b. New Customer -> create `users`, `customers`, and `accounts`
+          const hasMobile = Boolean(oauth.mobile);
+          const hasTerms = Boolean(payload.termsAccepted);
+
+          const createdUser = await trx
+            .insertInto("users")
+            .values({
+              email: oauth.email,
+              mobile: oauth.mobile,
+              name: oauth.fullName,
+              password: null,
+              image: oauth.avatarUrl,
+              role: "CUSTOMER",
+              email_verified: oauth.emailVerified ? nowIso : null,
+              mobile_verified: oauth.mobileVerified ? nowIso : null,
+              terms_accepted: hasTerms,
+              auth_status: "ACTIVE",
+              oauth_completed: hasMobile && hasTerms,
+              auth_provider: oauth.providerKey,
+              updated_at: nowIso,
+            })
+            .returningAll()
+            .executeTakeFirstOrThrow();
+
+          await trx
+            .insertInto("customers")
+            .values({
+              user_id: createdUser.id,
+              first_name: oauth.firstName,
+              middle_name: null,
+              last_name: oauth.lastName,
+              city: null,
+              address: null,
+              description: null,
+              background_image: null,
+              date_of_birth: oauth.dateOfBirth
+                ? oauth.dateOfBirth.toISOString()
+                : null,
+              gender: oauth.gender,
+              default_payment_method: "CARD",
+            })
+            .execute();
+
+          await upsertAccountRow(createdUser.id);
+
+          return createdUser;
+        });
+
+        const jwtSecret = process.env.JWT_SECRET;
+        if (!jwtSecret && process.env.NODE_ENV === "production") {
+          throw new Error("JWT_SECRET must be set in production");
+        }
+
+        const token = jwt.sign(
+          { id: user.id, role: user.role },
+          jwtSecret || "supersecretjwtkey",
+          { expiresIn: "30d" },
+        );
+
+        return reply.status(200).send({
+          message: "Успешный вход",
+          token,
+          requiresOnboarding: !user.oauth_completed,
+          user: {
+            id: user.id,
+            email: user.email,
+            mobile: user.mobile,
+            name: user.name,
+            image: user.image,
+            role: user.role,
+            auth_status: user.auth_status,
+            auth_provider: user.auth_provider,
+            oauth_completed: user.oauth_completed,
+            terms_accepted: user.terms_accepted,
+          },
+        });
+      } catch (error: any) {
+        if (error instanceof z.ZodError) {
+          return reply.status(400).send({
+            error: error.issues[0]?.message || "Ошибка валидации данных",
+            details: error.issues,
+          });
+        }
+        if (error instanceof Error && error.message === "ROLE_MISMATCH") {
+          return reply.status(403).send({
+            error:
+              "Этот аккаунт зарегистрирован как исполнитель. Используйте приложение для исполнителей.",
+          });
+        }
+        req.log.error(error, "OAuth Exchange Error");
+        return reply
+          .status(401)
+          .send({ error: "Не удалось выполнить вход через внешний сервис" });
+      }
+    },
+  );
+
+  // --------------------------------------------------------
+  // SEND SMS OTP TO VERIFY PHONE FOR OAUTH CUSTOMER
+  // --------------------------------------------------------
+  fastify.post<{ Body: z.infer<typeof SendOAuthPhoneOtpSchema> }>(
+    "/oauth/send-phone-otp",
+    { preHandler: [verifyAuth] },
+    async (req, reply) => {
+      try {
+        const userId = String(req.userId!);
+        const { mobile } = SendOAuthPhoneOtpSchema.parse(req.body);
+        const normalizedMobile = normalizeIdentifier(mobile);
+
+        // 1. Check 50s cooldown on both user and target phone (anti-SMS toll fraud)
+        const userCooldownKey = `oauth_phone_cooldown:${userId}`;
+        const phoneCooldownKey = `otp_cooldown:${normalizedMobile}`;
+        const [userTtl, phoneTtl] = await Promise.all([
+          redis.ttl(userCooldownKey),
+          redis.ttl(phoneCooldownKey),
+        ]);
+        const remainingTtl = Math.max(userTtl, phoneTtl);
+
+        if (remainingTtl > 0) {
+          return reply.status(429).send({
+            error: `Повторная отправка возможна через ${remainingTtl} сек.`,
+            retryAfter: remainingTtl,
+          });
+        }
+
+        // 2. Verify active customer exists
+        const currentUser = await db
+          .selectFrom("users")
+          .select(["id", "role", "mobile", "mobile_verified"])
+          .where("id", "=", userId)
+          .where("deleted_at", "is", null)
+          .executeTakeFirst();
+
+        if (!currentUser) {
+          return reply.status(404).send({ error: "Пользователь не найден" });
+        }
+        if (currentUser.role !== "CUSTOMER") {
+          return reply.status(403).send({ error: "Доступ запрещен" });
+        }
+
+        // 3. Reject if another active account already owns this mobile number
+        const existingOwner = await db
+          .selectFrom("users")
+          .select(["id"])
+          .where("mobile", "=", normalizedMobile)
+          .where("id", "!=", userId)
+          .where("deleted_at", "is", null)
+          .executeTakeFirst();
+
+        if (existingOwner) {
+          return reply.status(409).send({
+            error: "Этот номер телефона уже привязан к другому аккаунту",
+          });
+        }
+
+        // 4. Generate & store OTP scoped to (userId + mobile) for 10 minutes
+        const otp = generateOTP();
+        const otpKey = `oauth_phone_otp:${userId}:${normalizedMobile}`;
+        const attemptsKey = `oauth_phone_attempts:${userId}:${normalizedMobile}`;
+
+        await Promise.all([
+          redis.set(otpKey, otp, "EX", 600),
+          redis.set(userCooldownKey, "1", "EX", 50),
+          redis.set(phoneCooldownKey, "1", "EX", 50),
+          redis.del(attemptsKey),
+        ]);
+
+        try {
+          await dispatchOTP(false, normalizedMobile, otp);
+        } catch (dispatchError) {
+          await redis.del(otpKey, userCooldownKey, phoneCooldownKey);
+          throw dispatchError;
+        }
+
+        req.log.info(
+          { userId, mobile: normalizedMobile },
+          "OAuth phone verification OTP sent",
+        );
+
+        return reply.status(200).send({
+          message: "Код подтверждения отправлен по SMS",
+          cooldownSeconds: 50,
+        });
+      } catch (error: unknown) {
+        if (error instanceof z.ZodError) {
+          return reply.status(400).send({
+            error: error.issues[0]?.message || "Некорректный номер телефона",
+            details: error.issues,
+          });
+        }
+        req.log.error(error, "Send OAuth Phone OTP Error");
+        return reply
+          .status(500)
+          .send({ error: "Не удалось отправить SMS с кодом" });
+      }
+    },
+  );
+
+  // --------------------------------------------------------
+  // COMPLETE OAUTH ONBOARDING (VERIFY PHONE + ACCEPT TERMS)
+  // --------------------------------------------------------
+  fastify.patch<{ Body: z.infer<typeof CompleteOAuthSchema> }>(
+    "/oauth/complete",
+    { preHandler: [verifyAuth] },
+    async (req, reply) => {
+      try {
+        const userId = String(req.userId!);
+        const body = CompleteOAuthSchema.parse(req.body);
+
+        const currentUser = await db
+          .selectFrom("users")
+          .selectAll()
+          .where("id", "=", userId)
+          .where("deleted_at", "is", null)
+          .executeTakeFirst();
+
+        if (!currentUser) {
+          return reply.status(404).send({ error: "Пользователь не найден" });
+        }
+        if (currentUser.role !== "CUSTOMER") {
+          return reply.status(403).send({ error: "Доступ запрещен" });
+        }
+
+        if (!currentUser.terms_accepted && !body.termsAccepted) {
+          return reply.status(400).send({
+            error: "Необходимо принять Пользовательское соглашение",
+          });
+        }
+
+        const normalizedInputMobile = body.mobile
+          ? normalizeIdentifier(body.mobile)
+          : null;
+
+        const hasVerifiedMobile = Boolean(
+          currentUser.mobile && currentUser.mobile_verified,
+        );
+        const isChangingMobile =
+          normalizedInputMobile !== null &&
+          normalizedInputMobile !== currentUser.mobile;
+        const needsPhoneVerification = !hasVerifiedMobile || isChangingMobile;
+
+        const nowIso = new Date().toISOString();
+        let finalMobile = currentUser.mobile;
+        let finalMobileVerified = currentUser.mobile_verified;
+        let otpKeyToDelete: string | null = null;
+        let attemptsKeyToDelete: string | null = null;
+
+        if (needsPhoneVerification) {
+          if (!normalizedInputMobile) {
+            return reply.status(400).send({
+              error: "Укажите номер телефона для завершения регистрации",
+            });
+          }
+          if (!body.otp) {
+            return reply.status(400).send({
+              error: "Введите 6-значный код из SMS",
+            });
+          }
+
+          const otpKey = `oauth_phone_otp:${userId}:${normalizedInputMobile}`;
+          const attemptsKey = `oauth_phone_attempts:${userId}:${normalizedInputMobile}`;
+          const cachedOtp = await redis.get(otpKey);
+
+          if (!cachedOtp) {
+            return reply
+              .status(400)
+              .send({ error: "Неверный или просроченный код" });
+          }
+
+          if (!timingSafeOtpMatch(cachedOtp, body.otp)) {
+            const attempts = await redis.incr(attemptsKey);
+            if (attempts === 1) {
+              await redis.expire(attemptsKey, 600);
+            }
+            if (attempts >= MAX_OTP_ATTEMPTS) {
+              await redis.del(otpKey, attemptsKey);
+              return reply.status(429).send({
+                error:
+                  "Превышено число попыток. Запросите новый код подтверждения.",
+              });
+            }
+            return reply
+              .status(400)
+              .send({ error: "Неверный или просроченный код" });
+          }
+
+          // Re-check uniqueness right before writing (prevents race condition)
+          const existingOwner = await db
+            .selectFrom("users")
+            .select(["id"])
+            .where("mobile", "=", normalizedInputMobile)
+            .where("id", "!=", userId)
+            .where("deleted_at", "is", null)
+            .executeTakeFirst();
+
+          if (existingOwner) {
+            return reply.status(409).send({
+              error: "Этот номер телефона уже привязан к другому аккаунту",
+            });
+          }
+
+          finalMobile = normalizedInputMobile;
+          finalMobileVerified = nowIso;
+          otpKeyToDelete = otpKey;
+          attemptsKeyToDelete = attemptsKey;
+        }
+
+        const updatedUser = await db
+          .updateTable("users")
+          .set({
+            mobile: finalMobile,
+            mobile_verified: finalMobileVerified,
+            terms_accepted: true,
+            oauth_completed: true,
+            auth_status: "ACTIVE",
+            updated_at: nowIso,
+          })
+          .where("id", "=", userId)
+          .returningAll()
+          .executeTakeFirstOrThrow();
+
+        await markOAuthCompletedInCache(userId);
+
+        if (otpKeyToDelete && attemptsKeyToDelete) {
+          await redis.del(otpKeyToDelete, attemptsKeyToDelete);
+        }
+
+        return reply.status(200).send({
+          message: "Регистрация успешно завершена",
+          user: {
+            id: updatedUser.id,
+            email: updatedUser.email,
+            mobile: updatedUser.mobile,
+            name: updatedUser.name,
+            image: updatedUser.image,
+            role: updatedUser.role,
+            auth_status: updatedUser.auth_status,
+            auth_provider: updatedUser.auth_provider,
+            terms_accepted: updatedUser.terms_accepted,
+            oauth_completed: updatedUser.oauth_completed,
+          },
+        });
+      } catch (error: any) {
+        if (error instanceof z.ZodError) {
+          return reply.status(400).send({
+            error: error.issues[0]?.message || "Ошибка валидации данных",
+            details: error.issues,
+          });
+        }
+        // PostgreSQL unique_violation fallback on users.mobile
+        if (error?.code === "23505") {
+          return reply.status(409).send({
+            error: "Этот номер телефона уже привязан к другому аккаунту",
+          });
+        }
+        req.log.error(error, "Complete OAuth Error");
+        return reply
+          .status(500)
+          .send({ error: "Не удалось завершить регистрацию" });
       }
     },
   );

@@ -1,32 +1,24 @@
 import { FastifyInstance } from "fastify";
 import { Server, Socket } from "socket.io";
 import { createAdapter } from "@socket.io/redis-adapter";
+import { sql } from "kysely";
 import { redis, pubsub, subscriber } from "./redis.js";
 import { db } from "../db/index.js";
 
 // ==========================================
 // TYPE DEFINITIONS
 // ==========================================
-// interface SendMessagePayload {
-//   receiverId: string;
-//   text?: string;
-//   tempId?: string;
-//   imageUrl?: string;
-//   replyToId?: string;
-// }
-
-interface SendMessagePayload {
-  receiverId: string;
-  text?: string;
-  tempId?: string;
-  imageUrl?: string;
-  replyToId?: string;
-  messageId?: string; // ✅ Added: Present if already saved via HTTP POST
-  chatSessionId?: string; // ✅ Added
+interface MarkReadPayload {
+  chatSessionId?: string;
+  senderId?: string;
 }
 
-interface MarkReadPayload {
-  senderId: string;
+interface PresenceCheckPayload {
+  userId?: string;
+}
+
+interface TypingPayload {
+  receiverId?: string;
 }
 
 interface AuthenticatedSocket extends Socket {
@@ -34,10 +26,17 @@ interface AuthenticatedSocket extends Socket {
   role?: string;
 }
 
-let io: Server;
+let io: Server | undefined;
 
-export const initializeSocket = (fastify: FastifyInstance) => {
-  // 1. Configure Socket.io with Redis Adapter for horizontal scaling
+function parseSocketPayload<T>(data: unknown): T {
+  return (typeof data === "string" ? JSON.parse(data) : data) as T;
+}
+
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export const initializeSocket = (fastify: FastifyInstance): Server => {
   const allowedOrigins = process.env.CORS_ORIGINS
     ? process.env.CORS_ORIGINS.split(",")
     : "*";
@@ -69,8 +68,8 @@ export const initializeSocket = (fastify: FastifyInstance) => {
       return next(new Error("Authentication error: User ID required"));
     }
 
-    socket.userId = userId.toString();
-    socket.role = role?.toString() || "CUSTOMER"; // Default fallback
+    socket.userId = String(userId);
+    socket.role = role ? String(role) : "CUSTOMER";
     next();
   });
 
@@ -78,16 +77,15 @@ export const initializeSocket = (fastify: FastifyInstance) => {
   // CONNECTION HANDLER
   // ==========================================
   io.on("connection", async (socket: AuthenticatedSocket) => {
-    const userId = socket.userId!;
-    console.log(`🔌 Client Connected: ${userId} (Role: ${socket.role})`);
+    const activeIo = io;
+    const userId = socket.userId;
+    if (!activeIo || !userId) return;
 
     const personalRoom = `user_${userId}`;
     socket.join(personalRoom);
 
-    // If user is an Admin or Support, join the global admin broadcast room
     if (socket.role === "ADMINISTRATOR" || socket.role === "SUPPORT") {
       socket.join("admin_room");
-      console.log(`🛡️ User ${userId} joined admin_room`);
     }
 
     // --- PRESENCE: ONLINE ---
@@ -95,289 +93,179 @@ export const initializeSocket = (fastify: FastifyInstance) => {
       await redis.sadd("online_users", userId);
       await redis.del(`last_seen:${userId}`);
 
-      io.emit("user_status_changed", {
+      activeIo.emit("user_status_changed", {
         userId,
         isOnline: true,
         lastSeen: null,
       });
 
-      const onlineUsers = await redis.smembers("online_users");
-      socket.emit("online_users_list", onlineUsers);
-    } catch (error: any) {
-      console.error("❌ Redis Error during presence update:", error.message);
+      if (socket.role === "ADMINISTRATOR" || socket.role === "SUPPORT") {
+        const onlineUsers = await redis.smembers("online_users");
+        socket.emit("online_users_list", onlineUsers);
+      }
+    } catch (error: unknown) {
+      console.error(
+        "❌ Redis Error during presence update:",
+        getErrorMessage(error),
+      );
     }
 
-    // --- PRESENCE: CHECK STATUS (Requested by frontend on chat open) ---
+    // --- PRESENCE: CHECK STATUS ---
     socket.on("check_presence", async (data: unknown) => {
       try {
-        const parsedData = typeof data === "string" ? JSON.parse(data) : data;
-        const targetUserId = parsedData.userId?.toString();
-        if (!targetUserId) return;
+        const parsed = parseSocketPayload<PresenceCheckPayload>(data);
+        const requestedUserId = parsed.userId?.toString();
+        if (!requestedUserId) return;
 
-        // Skip checking if it's the generic admin route
-        if (targetUserId === "admin") {
-          socket.emit("user_presence", {
-            userId: "admin",
-            isOnline: true,
-            lastSeen: null,
-          });
-          return;
-        }
+        let targetUserId = requestedUserId;
 
-        const isOnline = await redis.sismember("online_users", targetUserId);
-        let lastSeen = null;
-
-        if (!isOnline) {
-          lastSeen = await redis.get(`last_seen:${targetUserId}`);
-        }
-
-        socket.emit("user_presence", {
-          userId: targetUserId,
-          isOnline: isOnline === 1,
-          lastSeen: lastSeen,
-        });
-      } catch (error: any) {
-        console.error("❌ Redis Error on check_presence:", error.message);
-      }
-    });
-
-    // --- CHAT: SEND MESSAGE ---
-    socket.on("send_message", async (data: unknown) => {
-      try {
-        const parsedData: SendMessagePayload =
-          typeof data === "string" ? JSON.parse(data) : data;
-        const {
-          receiverId,
-          text,
-          tempId,
-          imageUrl,
-          replyToId,
-          messageId,
-          chatSessionId,
-        } = parsedData;
-
-        // ✅ GUARD: If messageId is provided, POST /api/chats/messages already
-        // saved the message to PostgreSQL and emitted 'receive_message'.
-        // Skip the duplicate DB insert!
-        if (messageId) {
-          return;
-        }
-
-        if (!receiverId || (!text && !imageUrl)) {
-          socket.emit("error", { message: "Invalid message payload." });
-          return;
-        }
-
-        const isToAdmin = receiverId === "admin";
-        let targetUserId = receiverId.toString();
-
-        // 1. Fetch Admin ID dynamically if routed to 'admin'
-        if (isToAdmin) {
-          const adminUser = await (db as any)
+        if (requestedUserId === "admin") {
+          const adminUser = await db
             .selectFrom("users")
             .select("id")
-            .where("role", "=", "ADMINISTRATOR")
+            .where("role", "in", ["ADMINISTRATOR", "SUPPORT"])
+            .where("auth_status", "=", "ACTIVE")
             .executeTakeFirst();
 
           if (!adminUser) {
-            socket.emit("error", { message: "Support offline." });
+            socket.emit("user_presence", {
+              userId: "admin",
+              isOnline: false,
+              lastSeen: null,
+            });
             return;
           }
           targetUserId = adminUser.id;
         }
 
-        // 2. Sort STRING IDs alphabetically for consistent composite keys
-        const [user1_id, user2_id] = [userId, targetUserId].sort((a, b) =>
-          a.localeCompare(b),
+        const isOnline = await redis.sismember("online_users", targetUserId);
+        const lastSeen =
+          isOnline === 1 ? null : await redis.get(`last_seen:${targetUserId}`);
+
+        socket.emit("user_presence", {
+          userId: requestedUserId,
+          isOnline: isOnline === 1,
+          lastSeen,
+        });
+      } catch (error: unknown) {
+        console.error(
+          "❌ Redis Error on check_presence:",
+          getErrorMessage(error),
         );
-
-        // 3. Save to DB using String IDs
-        const session = await (db as any)
-          .insertInto("chat_sessions")
-          .values({ user1_id, user2_id, status: "OPEN" })
-          .onConflict((oc: any) =>
-            oc.columns(["user1_id", "user2_id"]).doUpdateSet({
-              status: "OPEN",
-              updated_at: new Date().toISOString(),
-            }),
-          )
-          .returningAll()
-          .executeTakeFirstOrThrow();
-
-        const savedMessage = await (db as any)
-          .insertInto("chat_messages")
-          .values({
-            chat_session_id: session.id,
-            sender_id: userId,
-            text: text || null,
-            image_url: imageUrl || null,
-            reply_to_id: replyToId ? replyToId.toString() : null,
-            is_read: false,
-          })
-          .returningAll()
-          .executeTakeFirstOrThrow();
-
-        socket.emit("message_confirmed", { tempId, message: savedMessage });
-
-        // 4. Dynamic Room Routing
-        const targetRoom = isToAdmin ? "admin_room" : `user_${targetUserId}`;
-
-        io.to(targetRoom)
-          .to(personalRoom) // Send back to sender
-          .emit("receive_message", {
-            ...savedMessage,
-            tempId: tempId || null,
-          });
-
-        // 5. FCM Push Notifications Routing
-        if (isToAdmin) {
-          await redis.xadd(
-            "system_events",
-            "*",
-            "event_type",
-            "DISPATCH_NOTIFICATION",
-            "payload",
-            JSON.stringify({
-              topic: "admin_alerts",
-              title: "Новый запрос в поддержку",
-              body: text ? text.substring(0, 100) : "📷 Фото",
-              type: "CHAT_FCM",
-              data: { sessionId: session.id, partnerId: userId },
-            }),
-          );
-        } else {
-          const isReceiverOnline = await redis.sismember(
-            "online_users",
-            targetUserId,
-          );
-          if (!isReceiverOnline) {
-            await redis.xadd(
-              "system_events",
-              "*",
-              "event_type",
-              "DISPATCH_NOTIFICATION",
-              "payload",
-              JSON.stringify({
-                userId: targetUserId,
-                title: "Новое сообщение",
-                body: text ? text.substring(0, 100) : "📷 Фото",
-                type: "CHAT_FCM",
-                data: { sessionId: session.id },
-              }),
-            );
-          }
-        }
-      } catch (error: any) {
-        console.error("❌ DB Error (send_message):", error.message);
-        socket.emit("error", { message: "Failed to process message." });
       }
     });
 
     // --- CHAT: READ RECEIPTS ---
     socket.on("mark_messages_read", async (data: unknown) => {
       try {
-        const parsedData: MarkReadPayload =
-          typeof data === "string" ? JSON.parse(data) : data;
-        const senderId = parsedData.senderId?.toString();
+        const parsed = parseSocketPayload<MarkReadPayload>(data);
+        const senderId = parsed.senderId?.toString();
+        const chatSessionId = parsed.chatSessionId?.toString();
 
-        if (!senderId) return;
+        if (!senderId || !chatSessionId || chatSessionId.startsWith("new_")) {
+          return;
+        }
 
-        // Handle admin route resolution if needed
         let targetSenderId = senderId;
         if (senderId === "admin") {
-          const adminUser = await (db as any)
+          const adminUser = await db
             .selectFrom("users")
             .select("id")
-            .where("role", "=", "ADMINISTRATOR")
+            .where("role", "in", ["ADMINISTRATOR", "SUPPORT"])
             .executeTakeFirst();
           if (adminUser) targetSenderId = adminUser.id;
         }
 
-        const [user1_id, user2_id] = [userId, targetSenderId].sort((a, b) =>
-          a.localeCompare(b),
-        );
+        const nowIso = new Date().toISOString();
 
-        const session = await (db as any)
-          .selectFrom("chat_sessions")
-          .where("user1_id", "=", user1_id)
-          .where("user2_id", "=", user2_id)
-          .select("id")
+        const result = await db
+          .updateTable("chat_messages")
+          .set({
+            is_read: true,
+            read_at: sql`now()`,
+          })
+          .where("chat_session_id", "=", chatSessionId)
+          .where("sender_id", "=", targetSenderId)
+          .where("is_read", "=", false)
           .executeTakeFirst();
 
-        if (session) {
-          const now = new Date();
+        if (Number(result.numUpdatedRows) > 0) {
+          const targetEmitRoom =
+            senderId === "admin" ? "admin_room" : `user_${targetSenderId}`;
 
-          const result = await (db as any)
-            .updateTable("chat_messages")
-            .set({
-              is_read: true,
-              read_at: now.toISOString(),
-            })
-            .where("chat_session_id", "=", session.id)
-            .where("sender_id", "=", targetSenderId)
-            .where("is_read", "=", false)
-            .executeTakeFirst();
+          activeIo.to(targetEmitRoom).emit("messages_read_by_recipient", {
+            chatSessionId,
+            readerId: userId,
+            readAt: nowIso,
+          });
 
-          if (Number(result.numUpdatedRows) > 0) {
-            const targetEmitRoom =
-              senderId === "admin" ? "admin_room" : `user_${targetSenderId}`;
-
-            io.to(targetEmitRoom).emit("messages_read_by_recipient", {
-              readerId: userId,
-              readAt: now.toISOString(),
-            });
-            socket.emit("read_status_synced", { partnerId: senderId });
-          }
+          socket.emit("read_status_synced", {
+            chatSessionId,
+            partnerId: senderId,
+          });
         }
-      } catch (error: any) {
-        console.error("❌ Error marking messages read:", error.message);
+      } catch (error: unknown) {
+        console.error(
+          "❌ Error marking messages read:",
+          getErrorMessage(error),
+        );
       }
     });
 
     // --- CHAT: TYPING INDICATORS ---
     socket.on("typing", (data: unknown) => {
       try {
-        const parsed = typeof data === "string" ? JSON.parse(data) : data;
+        const parsed = parseSocketPayload<TypingPayload>(data);
         if (parsed.receiverId) {
           const targetRoom =
             parsed.receiverId === "admin"
               ? "admin_room"
               : `user_${parsed.receiverId}`;
-          io.to(targetRoom).emit("user_typing", { userId });
+          activeIo.to(targetRoom).emit("user_typing", { userId });
         }
-      } catch (e) {}
+      } catch {
+        // Ignore malformed typing frames
+      }
     });
 
     socket.on("stop_typing", (data: unknown) => {
       try {
-        const parsed = typeof data === "string" ? JSON.parse(data) : data;
+        const parsed = parseSocketPayload<TypingPayload>(data);
         if (parsed.receiverId) {
           const targetRoom =
             parsed.receiverId === "admin"
               ? "admin_room"
               : `user_${parsed.receiverId}`;
-          io.to(targetRoom).emit("user_stopped_typing", { userId });
+          activeIo.to(targetRoom).emit("user_stopped_typing", { userId });
         }
-      } catch (e) {}
+      } catch {
+        // Ignore malformed typing frames
+      }
     });
 
-    // --- PRESENCE: OFFLINE ---
+    // --- PRESENCE: OFFLINE (MULTI-DEVICE SAFE) ---
     socket.on("disconnect", async () => {
-      const lastSeenTime = new Date().toISOString();
       try {
+        // Only mark offline if no other active sockets remain for this user
+        const remainingSockets = await activeIo.in(personalRoom).fetchSockets();
+        if (remainingSockets.length > 0) return;
+
+        const lastSeenTime = new Date().toISOString();
         await redis.srem("online_users", userId);
         await redis.set(`last_seen:${userId}`, lastSeenTime, "EX", 604800);
 
-        io.emit("user_status_changed", {
+        activeIo.emit("user_status_changed", {
           userId,
           isOnline: false,
           lastSeen: lastSeenTime,
         });
-      } catch (error: any) {
-        console.error("❌ Redis Error on disconnect:", error.message);
+      } catch (error: unknown) {
+        console.error("❌ Redis Error on disconnect:", getErrorMessage(error));
       }
     });
   });
+
+  return io;
 };
 
 export const getIO = (): Server => {
@@ -391,17 +279,28 @@ export const sendSystemNotification = (
   type: string,
   message: string,
   data: Record<string, unknown> = {},
-) => {
-  const activeIo = ioInstance || io;
+): void => {
+  const activeIo = ioInstance ?? io;
 
   if (!activeIo || !userId) {
     console.warn(
-      "⚠️ Cannot send notification: io instance missing or userId null",
+      "⚠️ Cannot send notification: io instance missing or userId empty",
     );
     return;
   }
 
+  const notificationId =
+    typeof data.notificationId === "string"
+      ? data.notificationId
+      : typeof data.id === "string"
+        ? data.id
+        : undefined;
+
+  const title = typeof data.title === "string" ? data.title : undefined;
+
   activeIo.to(`user_${userId}`).emit("notification", {
+    ...(notificationId ? { id: notificationId, notificationId } : {}),
+    ...(title ? { title } : {}),
     type,
     message,
     body: message,
