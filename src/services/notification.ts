@@ -385,7 +385,9 @@ export const notifyAdmins = async ({
 // ==========================================
 
 function formatRub(kopeks: number): string {
-  return `${(Math.abs(kopeks) / 100).toFixed(0)} ₽`;
+  const abs = Math.abs(kopeks);
+  const rubles = abs / 100;
+  return abs % 100 === 0 ? `${rubles.toFixed(0)} ₽` : `${rubles.toFixed(2)} ₽`;
 }
 
 export const notifyWorkerCommissionDue = async (params: {
@@ -394,6 +396,8 @@ export const notifyWorkerCommissionDue = async (params: {
   balanceKopeks: number;
   debtLimitKopeks?: number;
   dedupeKey: string;
+  dedupeTtlSec?: number;
+  customBody?: string;
   type?: NotificationType;
 }): Promise<boolean> => {
   const debtStr = formatRub(params.balanceKopeks);
@@ -414,7 +418,9 @@ export const notifyWorkerCommissionDue = async (params: {
     },
     REMINDER: {
       title: "Напоминание об оплате комиссии",
-      body: `У вас есть непогашенная комиссия ${debtStr}. Пожалуйста, пополните баланс в ближайшее время.`,
+      body:
+        params.customBody ||
+        `У вас есть непогашенная комиссия ${debtStr}. Пожалуйста, внесите оплату в ближайшее время.`,
     },
   }[params.event];
 
@@ -424,10 +430,72 @@ export const notifyWorkerCommissionDue = async (params: {
     body: templates.body,
     type: params.type ?? "SYSTEM",
     dedupeKey: params.dedupeKey,
+    dedupeTtlSec: params.dedupeTtlSec ?? 86_400,
     data: {
       url: "/wallet",
       subType: `COMMISSION_${params.event}`,
       balanceKopeks: params.balanceKopeks,
+    },
+  });
+};
+
+export const notifyWorkerSettlementReceived = async (params: {
+  workerId: string;
+  amountKopeks: number;
+  newBalanceKopeks: number;
+  reference: string;
+  type?: NotificationType;
+}): Promise<boolean> => {
+  const paidStr = formatRub(params.amountKopeks);
+  const remainingDebt = Math.max(0, -params.newBalanceKopeks);
+  const balanceText =
+    remainingDebt > 0
+      ? `Остаток долга: ${formatRub(remainingDebt)}.`
+      : "Задолженность полностью погашена.";
+
+  return notifyUser({
+    userId: params.workerId,
+    title: "Оплата комиссии принята",
+    body: `Зачислено ${paidStr} (${params.reference}). ${balanceText}`,
+    type: params.type ?? "SYSTEM",
+    dedupeKey: `settlement_notif:${params.workerId}:${params.reference}`,
+    dedupeTtlSec: 86_400,
+    data: {
+      url: "/wallet",
+      subType: "COMMISSION_SETTLED",
+      amountKopeks: params.amountKopeks,
+      balanceKopeks: params.newBalanceKopeks,
+      reference: params.reference,
+    },
+  });
+};
+
+export const notifyWorkerManualCashPolicy = async (params: {
+  workerId: string;
+  manualCashBan: boolean;
+  canAcceptCash: boolean;
+  reason?: string;
+  type?: NotificationType;
+}): Promise<boolean> => {
+  const title = params.manualCashBan
+    ? "Наличные заказы отключены администратором"
+    : "Ограничение на наличные заказы снято";
+
+  const body = params.manualCashBan
+    ? params.reason ||
+      "Администратор временно ограничил прием наличных заказов. Свяжитесь с поддержкой."
+    : params.canAcceptCash
+      ? "Вы снова можете принимать заказы с оплатой наличными."
+      : "Ручное ограничение снято, но для приема наличных необходимо погасить задолженность по комиссии.";
+
+  return notifyUser({
+    userId: params.workerId,
+    title,
+    body,
+    type: params.type ?? "SYSTEM",
+    data: {
+      url: "/wallet",
+      subType: params.manualCashBan ? "CASH_MANUAL_BAN" : "CASH_MANUAL_UNBAN",
     },
   });
 };

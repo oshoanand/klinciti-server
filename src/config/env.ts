@@ -3,7 +3,7 @@ import path from "path";
 
 const rootEnvPath = path.resolve(process.cwd(), ".env");
 
-console.log(rootEnvPath);
+// console.log(rootEnvPath);
 
 dotenv.config({ path: rootEnvPath });
 

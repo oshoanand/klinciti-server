@@ -20,7 +20,7 @@ export type BigIntDefaultColumn = ColumnType<
   number | string | bigint
 >;
 
-export type PaymentMethod = "CARD" | "CASH" | "BANK";
+export type PaymentMethod = "CARD" | "CASH" | "BANK" | "B2B_INVOICE";
 
 export type WalletLedgerEntryType =
   | "CASH_COMMISSION_DEBIT"
@@ -206,6 +206,7 @@ export interface GarbageDisposerDatabase {
 
   worker_wallets: WorkerWalletsTable;
   worker_wallet_ledger: WorkerWalletLedgerTable;
+  system_settings: SystemSettingsTable;
 }
 
 export type Database = GarbageDisposerDatabase;
@@ -648,6 +649,11 @@ export interface WorkerWalletsTable {
     Date | string | null
   >;
   updated_at: ColumnType<Date, Date | string | undefined, Date | string>;
+  debt_since: ColumnType<
+    Date | null,
+    Date | string | null | undefined,
+    Date | string | null
+  >;
 }
 
 export interface WorkerWalletLedgerTable {
@@ -663,6 +669,13 @@ export interface WorkerWalletLedgerTable {
   note: NullableColumn<string>;
   metadata: ColumnType<Json, Json | string | undefined, Json | string>;
   created_at: ColumnType<Date, Date | string | undefined, never>;
+}
+
+export interface SystemSettingsTable {
+  key: string;
+  value: ColumnType<Json, Json | string, Json | string>;
+  updated_by: NullableColumn<string>;
+  updated_at: ColumnType<Date, Date | string | undefined, Date | string>;
 }
 
 // ========================================================
