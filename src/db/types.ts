@@ -84,7 +84,8 @@ export type NotificationType =
   | "ALERT"
   | "WARNING"
   | "PROMO"
-  | "SYSTEM";
+  | "SYSTEM"
+  | "CHAT_FCM";
 
 export type TargetType = "token" | "topic" | "FCM" | "EMAIL" | "SMS";
 

@@ -34,6 +34,7 @@ import userRoutes from "./routes/user.js";
 import adminRoutes from "./routes/admin.js";
 import financeRoutes from "./routes/finance.js";
 import cashWalletRoutes from "./routes/cash-wallet.js";
+import adminFCMBroadcastRoutes from "./routes/admin-broadcast.js";
 
 // ============================================================================
 // TYPES & CONSTANTS
@@ -355,6 +356,7 @@ async function buildServer() {
   await fastify.register(adminRoutes, { prefix: "/api/admin" });
   await fastify.register(financeRoutes, { prefix: "/api/finance" });
   await fastify.register(cashWalletRoutes, { prefix: "/api" });
+  await fastify.register(adminFCMBroadcastRoutes, { prefix: "/api" });
 
   // 6. Health Check Route (verifies PostgreSQL & Redis)
   fastify.get("/api/health", async (_request, reply) => {

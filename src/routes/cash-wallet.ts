@@ -1101,7 +1101,7 @@ export default async function cashWalletRoutes(
   //  ADMIN / WORKER: Immutable Ledger History (Paginated + Admin Name)
   // --------------------------------------------------------------------------
   fastify.get(
-    "/workers/:workerId/ledger",
+    "/admin/workers/:workerId/ledger",
     { preHandler: [verifyAuth] },
     async (req: FastifyRequest, reply: FastifyReply) => {
       try {

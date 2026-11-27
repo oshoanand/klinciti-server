@@ -8,8 +8,14 @@ import { getIO, sendSystemNotification } from "../libs/socket.js";
 export type { NotificationType };
 
 // ==========================================
-// TYPE DEFINITIONS
+// CONSTANTS & TYPE DEFINITIONS
 // ==========================================
+export const FCM_TOPICS = {
+  CUSTOMER: "klinciti_customers_topic",
+  WORKER: "klinciti_workers_topic",
+  ADMIN: "admin_alerts",
+} as const;
+
 export interface NotifyUserProps {
   userId: string;
   title: string;
@@ -35,6 +41,31 @@ export interface NotifyAdminsProps {
   /** Optional idempotency prefix; scoped per admin automatically */
   dedupeKeyPrefix?: string;
   dedupeTtlSec?: number;
+}
+
+export type BroadcastAudience = "ALL" | "CUSTOMER" | "WORKER" | "ADMIN";
+
+export interface BroadcastNotificationProps {
+  title: string;
+  body: string;
+  audience: BroadcastAudience;
+  category?: "PROMO" | "GREETING" | "ANNOUNCEMENT";
+  imageUrl?: string | null;
+  deepLink?: string | null;
+  saveToInApp?: boolean;
+  /** Default true: uses FCM topics/conditions managed by fcm-stream-consumer */
+  useTopic?: boolean;
+  dedupeKey?: string;
+}
+
+export interface BroadcastResult {
+  audience: BroadcastAudience;
+  target: string;
+  targetUsersCount: number;
+  inAppSavedCount: number;
+  fcmSuccessCount: number;
+  fcmFailureCount: number;
+  topicMessageId: string | null;
 }
 
 // ==========================================
@@ -200,7 +231,7 @@ export const notifyUser = async ({
       );
     }
 
-    // 4. Format FCM payload (now always carries `type` and `notificationId`)
+    // 4. Format FCM payload (always carries `type` and `notificationId`)
     let fcmResponseId: string | null = null;
     let lastFcmError: string | null = null;
 
@@ -378,6 +409,248 @@ export const notifyAdmins = async ({
     console.error("❌ Notify Admins Error:", getErrorMessage(error));
     return false;
   }
+};
+
+// ==========================================
+// PUBLIC FCM BROADCAST (PROMOS / GREETINGS)
+// ==========================================
+
+export const broadcastPublicNotification = async (
+  params: BroadcastNotificationProps,
+): Promise<BroadcastResult> => {
+  if (params.dedupeKey) {
+    const acquired = await acquireDedupeLock(params.dedupeKey, 300);
+    if (!acquired) {
+      throw new Error("Рассылка с таким идентификатором уже отправлена");
+    }
+  }
+
+  const useTopic = params.useTopic ?? true;
+  const category = params.category ?? "ANNOUNCEMENT";
+  const linkUrl = params.deepLink?.trim() || "/";
+  const imageUrl = params.imageUrl?.trim() || undefined;
+  const payloadData: Record<string, unknown> = {
+    type: "INFO",
+    category,
+    url: linkUrl,
+    ...(imageUrl ? { imageUrl } : {}),
+  };
+
+  // 1. Fetch active users matching audience (for in-app bell & multicast fallback)
+  let usersQuery = db
+    .selectFrom("users")
+    .select(["id", "fcm_token"])
+    .where("deleted_at", "is", null)
+    .where("auth_status", "=", "ACTIVE");
+
+  if (params.audience === "CUSTOMER") {
+    usersQuery = usersQuery.where("role", "=", "CUSTOMER");
+  } else if (params.audience === "WORKER") {
+    usersQuery = usersQuery.where("role", "=", "WORKER");
+  } else if (params.audience === "ADMIN") {
+    usersQuery = usersQuery.where("role", "in", [
+      "ADMINISTRATOR",
+      "SUPPORT",
+    ] as const);
+  } else {
+    // ALL public users = Customers + Workers
+    usersQuery = usersQuery.where("role", "in", [
+      "CUSTOMER",
+      "WORKER",
+    ] as const);
+  }
+
+  const users = await usersQuery.execute();
+  let inAppSavedCount = 0;
+
+  // 2. Batch-save in-app notifications (chunks of 500)
+  if (params.saveToInApp !== false && users.length > 0) {
+    const safeJson = toSafeJson(payloadData);
+    for (let i = 0; i < users.length; i += 500) {
+      const chunk = users.slice(i, i + 500);
+      await db
+        .insertInto("notifications")
+        .values(
+          chunk.map((u) => ({
+            id: randomUUID(),
+            user_id: u.id,
+            title: params.title,
+            message: params.body,
+            type: "INFO" as NotificationType,
+            data: safeJson,
+            link: linkUrl,
+          })),
+        )
+        .execute();
+      inAppSavedCount += chunk.length;
+    }
+
+    // Emit live Socket.io banner to connected users
+    try {
+      const io = getIO();
+      for (const u of users) {
+        sendSystemNotification(io, u.id, "INFO", params.body, {
+          title: params.title,
+          ...payloadData,
+        });
+      }
+    } catch {
+      // Socket delivery is optional if not initialized
+    }
+  }
+
+  const fcmData = stringifyDataPayload(payloadData);
+  const fcmNotification = {
+    title: params.title,
+    body: params.body,
+    ...(imageUrl ? { imageUrl } : {}),
+  };
+
+  const commonFcmOptions = {
+    notification: fcmNotification,
+    data: fcmData,
+    android: {
+      priority: "high" as const,
+      notification: {
+        channelId: "klinciti_high_priority",
+        sound: "default",
+        ...(imageUrl ? { imageUrl } : {}),
+      },
+    },
+    apns: {
+      payload: { aps: { sound: "default", mutableContent: true } },
+      ...(imageUrl ? { fcmOptions: { imageUrl } } : {}),
+    },
+  };
+
+  let topicMessageId: string | null = null;
+  let fcmSuccessCount = 0;
+  let fcmFailureCount = 0;
+  let auditTarget = `broadcast:${params.audience}:${category}`;
+
+  // 3A. Topic / Condition delivery (default — matches fcm-stream-consumer topics)
+  if (useTopic) {
+    try {
+      if (params.audience === "ALL") {
+        const condition = `'${FCM_TOPICS.CUSTOMER}' in topics || '${FCM_TOPICS.WORKER}' in topics`;
+        auditTarget = condition;
+        topicMessageId = await messaging.send({
+          condition,
+          ...commonFcmOptions,
+        });
+      } else {
+        const topic = FCM_TOPICS[params.audience];
+        auditTarget = topic;
+        topicMessageId = await messaging.send({
+          topic,
+          ...commonFcmOptions,
+        });
+      }
+
+      fcmSuccessCount = users.length;
+
+      await db
+        .insertInto("notification_logs")
+        .values({
+          title: params.title,
+          body: params.body,
+          target_type: "topic" as TargetType,
+          target: auditTarget,
+          status: "SUCCESS",
+          message_id: topicMessageId,
+          error_details: null,
+        })
+        .execute();
+    } catch (err: unknown) {
+      fcmFailureCount = users.length;
+      await db
+        .insertInto("notification_logs")
+        .values({
+          title: params.title,
+          body: params.body,
+          target_type: "topic" as TargetType,
+          target: auditTarget,
+          status: "FAILED",
+          message_id: null,
+          error_details: getErrorMessage(err),
+        })
+        .execute();
+      throw err;
+    }
+  } else {
+    // 3B. Direct Multicast fallback (batches of 500 tokens)
+    const tokenPairs = users
+      .filter((u) => Boolean(u.fcm_token?.trim()))
+      .map((u) => ({ userId: u.id, token: u.fcm_token!.trim() }));
+
+    const invalidTokens: string[] = [];
+
+    for (let i = 0; i < tokenPairs.length; i += 500) {
+      const batch = tokenPairs.slice(i, i + 500);
+      try {
+        const res = await messaging.sendEachForMulticast({
+          tokens: batch.map((b) => b.token),
+          ...commonFcmOptions,
+        });
+
+        fcmSuccessCount += res.successCount;
+        fcmFailureCount += res.failureCount;
+
+        res.responses.forEach((r, idx) => {
+          if (!r.success && r.error) {
+            const code = r.error.code;
+            if (
+              code === "messaging/invalid-registration-token" ||
+              code === "messaging/registration-token-not-registered" ||
+              code === "messaging/mismatched-credential"
+            ) {
+              invalidTokens.push(batch[idx].token);
+            }
+          }
+        });
+      } catch (err: unknown) {
+        fcmFailureCount += batch.length;
+        console.error(
+          "❌ Multicast broadcast batch failed:",
+          getErrorMessage(err),
+        );
+      }
+    }
+
+    if (invalidTokens.length > 0) {
+      await db
+        .updateTable("users")
+        .set({ fcm_token: null, updated_at: new Date() })
+        .where("fcm_token", "in", invalidTokens)
+        .execute()
+        .catch(() => {});
+    }
+
+    await db
+      .insertInto("notification_logs")
+      .values({
+        title: params.title,
+        body: params.body,
+        target_type: "topic" as TargetType,
+        target: auditTarget,
+        status:
+          fcmSuccessCount > 0 || tokenPairs.length === 0 ? "SUCCESS" : "FAILED",
+        message_id: `multicast:${fcmSuccessCount}/${tokenPairs.length}`,
+        error_details:
+          fcmFailureCount > 0 ? `Failed tokens: ${fcmFailureCount}` : null,
+      })
+      .execute();
+  }
+
+  return {
+    audience: params.audience,
+    target: auditTarget,
+    targetUsersCount: users.length,
+    inAppSavedCount,
+    fcmSuccessCount,
+    fcmFailureCount,
+    topicMessageId,
+  };
 };
 
 // ==========================================

@@ -5,7 +5,7 @@ import type { MessagingTopicManagementResponse } from "firebase-admin/messaging"
 import { db } from "../db/index.js";
 import { messaging } from "../libs/firebase.js";
 import { redis } from "../libs/redis.js";
-import { getUserTopic } from "../services/notification.js";
+import { FCM_TOPICS, getUserTopic } from "../services/notification.js";
 
 // ============================================================================
 // 1. CONFIGURATION & TOPIC MAP
@@ -19,12 +19,6 @@ const BLOCK_MS = 5000;
 const BATCH_SIZE = 20;
 const CLAIM_IDLE_MS = 60_000; // Reclaim messages stuck for > 60s
 const MAX_DELIVERY_ATTEMPTS = 5;
-
-export const FCM_TOPICS = {
-  CUSTOMER: "klinciti_customers_topic",
-  WORKER: "klinciti_workers_topic",
-  ADMIN: "admin_alerts",
-} as const;
 
 const ALL_ROLE_TOPICS: readonly string[] = [
   FCM_TOPICS.CUSTOMER,

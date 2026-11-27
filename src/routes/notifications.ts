@@ -1,7 +1,7 @@
 import { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
 import { db } from "../db/index.js";
-import { verifyAuth, AuthenticatedRequest } from "../middlewares/auth.js";
+import { AuthenticatedRequest, verifyAuth } from "../middlewares/auth.js";
 
 const NotificationIdParamSchema = z.object({
   id: z.string().uuid("Некорректный ID уведомления"),
@@ -11,6 +11,23 @@ const PaginationQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   offset: z.coerce.number().int().min(0).default(0),
 });
+
+function parseNotificationData(raw: unknown): Record<string, unknown> | null {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 
 export default async function notificationRoutes(fastify: FastifyInstance) {
   // --------------------------------------------------------
@@ -26,32 +43,39 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
 
         const rows = await db
           .selectFrom("notifications")
-          .selectAll()
+          .select([
+            "id",
+            "user_id",
+            "title",
+            "message",
+            "type",
+            "link",
+            "is_read",
+            "data",
+            "created_at",
+          ])
           .where("user_id", "=", userId)
           .orderBy("created_at", "desc")
           .limit(limit)
           .offset(offset)
           .execute();
 
-        // Normalize `data` (handle JSON string vs JSONB object) and `created_at` ISO format
-        const notifications = rows.map((row: any) => {
-          let parsedData = row.data;
-          if (typeof parsedData === "string" && parsedData.trim().length > 0) {
-            try {
-              parsedData = JSON.parse(parsedData);
-            } catch {
-              parsedData = null;
-            }
-          }
+        const notifications = rows.map((row) => {
+          const parsedData = parseNotificationData(row.data);
+          const dataType =
+            typeof parsedData?.type === "string" ? parsedData.type : null;
+          const dataUrl =
+            typeof parsedData?.url === "string" ? parsedData.url : null;
 
           return {
             id: String(row.id),
             user_id: String(row.user_id),
             title: row.title ?? "",
-            message: row.message ?? row.body ?? "",
-            type: row.type ?? parsedData?.type ?? "INFO",
+            message: row.message ?? "",
+            type: row.type ?? dataType ?? "INFO",
+            link: row.link ?? dataUrl ?? null,
             is_read: Boolean(row.is_read),
-            data: parsedData ?? null,
+            data: parsedData,
             created_at:
               row.created_at instanceof Date
                 ? row.created_at.toISOString()
@@ -60,7 +84,7 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
         });
 
         return reply.status(200).send(notifications);
-      } catch (error: any) {
+      } catch (error: unknown) {
         if (error instanceof z.ZodError) {
           return reply.status(400).send({
             error: error.issues[0]?.message || "Некорректные параметры запроса",
@@ -74,7 +98,7 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
 
   // --------------------------------------------------------
   // 2. PATCH /mark-all-read : Mark All Notifications as Read
-  // (Defined before /:id/read for clean static route priority)
+  // (Defined before /:id/read for static route priority)
   // --------------------------------------------------------
   fastify.patch(
     "/mark-all-read",
@@ -83,15 +107,18 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
       try {
         const userId = String(req.userId!);
 
-        await db
+        const res = await db
           .updateTable("notifications")
           .set({ is_read: true })
           .where("user_id", "=", userId)
           .where("is_read", "=", false)
-          .execute();
+          .executeTakeFirst();
 
-        return reply.status(200).send({ success: true });
-      } catch (error: any) {
+        return reply.status(200).send({
+          success: true,
+          updated: Number(res.numUpdatedRows ?? 0),
+        });
+      } catch (error: unknown) {
         req.log.error(error, "Mark all notifications read error");
         return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
       }
@@ -121,8 +148,11 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
           return reply.status(404).send({ error: "Уведомление не найдено" });
         }
 
-        return reply.status(200).send({ success: true, id: updated.id });
-      } catch (error: any) {
+        return reply.status(200).send({
+          success: true,
+          id: String(updated.id),
+        });
+      } catch (error: unknown) {
         if (error instanceof z.ZodError) {
           return reply.status(400).send({
             error: error.issues[0]?.message || "Некорректный ID уведомления",

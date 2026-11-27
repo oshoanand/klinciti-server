@@ -1,9 +1,10 @@
-import { FastifyInstance } from "fastify";
-import { Server, Socket } from "socket.io";
 import { createAdapter } from "@socket.io/redis-adapter";
+import { FastifyInstance } from "fastify";
+import jwt from "jsonwebtoken";
 import { sql } from "kysely";
-import { redis, pubsub, subscriber } from "./redis.js";
+import { Server, Socket } from "socket.io";
 import { db } from "../db/index.js";
+import { pubsub, redis, subscriber } from "./redis.js";
 
 // ==========================================
 // TYPE DEFINITIONS
@@ -21,6 +22,13 @@ interface TypingPayload {
   receiverId?: string;
 }
 
+interface JwtPayloadShape {
+  userId?: string;
+  id?: string;
+  sub?: string;
+  role?: string;
+}
+
 interface AuthenticatedSocket extends Socket {
   userId?: string;
   role?: string;
@@ -28,18 +36,38 @@ interface AuthenticatedSocket extends Socket {
 
 let io: Server | undefined;
 
-function parseSocketPayload<T>(data: unknown): T {
-  return (typeof data === "string" ? JSON.parse(data) : data) as T;
+function parseSocketPayload<T extends object>(data: unknown): T {
+  if (typeof data === "string") {
+    try {
+      const parsed = JSON.parse(data);
+      return (parsed && typeof parsed === "object" ? parsed : {}) as T;
+    } catch {
+      return {} as T;
+    }
+  }
+  return (data && typeof data === "object" ? data : {}) as T;
 }
 
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function isStaffRole(role: string | undefined): boolean {
+  const upper = (role ?? "").toUpperCase();
+  return upper === "ADMINISTRATOR" || upper === "SUPPORT";
+}
+
 export const initializeSocket = (fastify: FastifyInstance): Server => {
   const allowedOrigins = process.env.CORS_ORIGINS
-    ? process.env.CORS_ORIGINS.split(",")
+    ? process.env.CORS_ORIGINS.split(",").map((o) => o.trim())
     : "*";
+
+  const jwtSecret = process.env.JWT_SECRET;
+  if (!jwtSecret) {
+    throw new Error(
+      "JWT_SECRET environment variable is required for Socket.io",
+    );
+  }
 
   io = new Server(fastify.server, {
     path: "/socket.io",
@@ -57,20 +85,34 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
   fastify.decorate("io", io);
 
   // ==========================================
-  // MIDDLEWARE: AUTHENTICATION
+  // MIDDLEWARE: VERIFIED JWT AUTHENTICATION
   // ==========================================
   io.use((socket: AuthenticatedSocket, next) => {
-    const userId =
-      socket.handshake.auth?.userId || socket.handshake.query?.userId;
-    const role = socket.handshake.auth?.role || socket.handshake.query?.role;
+    const rawToken =
+      socket.handshake.auth?.token ||
+      socket.handshake.headers?.authorization?.replace(/^Bearer\s+/i, "") ||
+      socket.handshake.query?.token;
 
-    if (!userId) {
-      return next(new Error("Authentication error: User ID required"));
+    if (!rawToken || typeof rawToken !== "string") {
+      return next(new Error("401 Unauthorized: JWT token required"));
     }
 
-    socket.userId = String(userId);
-    socket.role = role ? String(role) : "CUSTOMER";
-    next();
+    try {
+      const decoded = jwt.verify(rawToken, jwtSecret) as JwtPayloadShape;
+      const userId = decoded.userId ?? decoded.id ?? decoded.sub;
+
+      if (!userId) {
+        return next(new Error("401 Unauthorized: Invalid token payload"));
+      }
+
+      socket.userId = String(userId);
+      socket.role = decoded.role
+        ? String(decoded.role).toUpperCase()
+        : "CUSTOMER";
+      return next();
+    } catch {
+      return next(new Error("401 Unauthorized: Invalid or expired JWT token"));
+    }
   });
 
   // ==========================================
@@ -82,10 +124,10 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
     if (!activeIo || !userId) return;
 
     const personalRoom = `user_${userId}`;
-    socket.join(personalRoom);
+    await socket.join(personalRoom);
 
-    if (socket.role === "ADMINISTRATOR" || socket.role === "SUPPORT") {
-      socket.join("admin_room");
+    if (isStaffRole(socket.role)) {
+      await socket.join("admin_room");
     }
 
     // --- PRESENCE: ONLINE ---
@@ -99,7 +141,7 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
         lastSeen: null,
       });
 
-      if (socket.role === "ADMINISTRATOR" || socket.role === "SUPPORT") {
+      if (isStaffRole(socket.role)) {
         const onlineUsers = await redis.smembers("online_users");
         socket.emit("online_users_list", onlineUsers);
       }
@@ -125,6 +167,7 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
             .select("id")
             .where("role", "in", ["ADMINISTRATOR", "SUPPORT"])
             .where("auth_status", "=", "ACTIVE")
+            .where("deleted_at", "is", null)
             .executeTakeFirst();
 
           if (!adminUser) {
@@ -135,7 +178,7 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
             });
             return;
           }
-          targetUserId = adminUser.id;
+          targetUserId = String(adminUser.id);
         }
 
         const isOnline = await redis.sismember("online_users", targetUserId);
@@ -155,7 +198,7 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
       }
     });
 
-    // --- CHAT: READ RECEIPTS ---
+    // --- CHAT: READ RECEIPTS (WITH SESSION MEMBERSHIP CHECK) ---
     socket.on("mark_messages_read", async (data: unknown) => {
       try {
         const parsed = parseSocketPayload<MarkReadPayload>(data);
@@ -166,15 +209,22 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
           return;
         }
 
-        let targetSenderId = senderId;
-        if (senderId === "admin") {
-          const adminUser = await db
-            .selectFrom("users")
-            .select("id")
-            .where("role", "in", ["ADMINISTRATOR", "SUPPORT"])
-            .executeTakeFirst();
-          if (adminUser) targetSenderId = adminUser.id;
+        // Verify caller actually belongs to this chat session
+        const session = await db
+          .selectFrom("chat_sessions")
+          .select(["id", "user1_id", "user2_id"])
+          .where("id", "=", chatSessionId)
+          .executeTakeFirst();
+
+        if (
+          !session ||
+          (session.user1_id !== userId && session.user2_id !== userId)
+        ) {
+          return;
         }
+
+        const partnerId =
+          session.user1_id === userId ? session.user2_id : session.user1_id;
 
         const nowIso = new Date().toISOString();
 
@@ -185,13 +235,13 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
             read_at: sql`now()`,
           })
           .where("chat_session_id", "=", chatSessionId)
-          .where("sender_id", "=", targetSenderId)
+          .where("sender_id", "=", partnerId)
           .where("is_read", "=", false)
           .executeTakeFirst();
 
-        if (Number(result.numUpdatedRows) > 0) {
+        if (Number(result.numUpdatedRows ?? 0) > 0) {
           const targetEmitRoom =
-            senderId === "admin" ? "admin_room" : `user_${targetSenderId}`;
+            senderId === "admin" ? "admin_room" : `user_${partnerId}`;
 
           activeIo.to(targetEmitRoom).emit("messages_read_by_recipient", {
             chatSessionId,
@@ -199,9 +249,10 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
             readAt: nowIso,
           });
 
-          socket.emit("read_status_synced", {
+          // Sync across ALL of the reader's active devices
+          activeIo.to(personalRoom).emit("read_status_synced", {
             chatSessionId,
-            partnerId: senderId,
+            partnerId,
           });
         }
       } catch (error: unknown) {
@@ -246,7 +297,6 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
     // --- PRESENCE: OFFLINE (MULTI-DEVICE SAFE) ---
     socket.on("disconnect", async () => {
       try {
-        // Only mark offline if no other active sockets remain for this user
         const remainingSockets = await activeIo.in(personalRoom).fetchSockets();
         if (remainingSockets.length > 0) return;
 
