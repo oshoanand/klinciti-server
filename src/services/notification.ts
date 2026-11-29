@@ -1,6 +1,12 @@
 import { randomUUID } from "crypto";
+import { sql } from "kysely";
 import { db } from "../db/index.js";
-import type { Json, NotificationType, TargetType } from "../db/types.js";
+import type {
+  AppContext,
+  Json,
+  NotificationType,
+  TargetType,
+} from "../db/types.js";
 import { messaging } from "../libs/firebase.js";
 import { redis } from "../libs/redis.js";
 import { getIO, sendSystemNotification } from "../libs/socket.js";
@@ -16,11 +22,19 @@ export const FCM_TOPICS = {
   ADMIN: "admin_alerts",
 } as const;
 
+const INVALID_TOKEN_CODES = new Set<string>([
+  "messaging/invalid-registration-token",
+  "messaging/registration-token-not-registered",
+  "messaging/mismatched-credential",
+]);
+
 export interface NotifyUserProps {
   userId: string;
   title: string;
   body: string;
   type: NotificationType;
+  /** Target app ('CUSTOMER' | 'WORKER' | 'ADMINISTRATOR'). Null/omitted delivers to all apps. */
+  appContext?: AppContext | null;
   data?: Record<string, unknown>;
   saveToDb?: boolean;
   /** Optional idempotency key (e.g. `comm_due:${workerId}:2026-11-23`) */
@@ -75,14 +89,6 @@ function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function getFirebaseErrorCode(error: unknown): string | undefined {
-  if (typeof error === "object" && error !== null && "code" in error) {
-    const code = (error as { code?: unknown }).code;
-    return typeof code === "string" ? code : undefined;
-  }
-  return undefined;
-}
-
 function toSafeJson(data: Record<string, unknown>): Json {
   const serialized = JSON.stringify(data, (_key, value: unknown) =>
     typeof value === "bigint" ? value.toString() : value,
@@ -91,21 +97,28 @@ function toSafeJson(data: Record<string, unknown>): Json {
 }
 
 /**
- * Normalizes a phone number into a Firebase Topic.
- * Converts "+79898989898" or "8 (989) 898-98-98" -> "user_9898989898"
+ * Normalizes a phone number into a personal Firebase Topic.
+ * When `appContext` is provided, scopes the topic strictly per app
+ * (e.g. `user_9898989898_worker`) so dual-role users never receive cross-app pushes.
  */
-export const getUserTopic = (phone: string | null): string | null => {
+export const getUserTopic = (
+  phone: string | null,
+  appContext?: AppContext | null,
+): string | null => {
   if (!phone) return null;
 
   const digits = phone.replace(/\D/g, "");
-  if (
-    digits.length === 11 &&
-    (digits.startsWith("7") || digits.startsWith("8"))
-  ) {
-    return `user_${digits.slice(1)}`;
-  }
+  const normalized =
+    digits.length === 11 && (digits.startsWith("7") || digits.startsWith("8"))
+      ? digits.slice(1)
+      : digits;
 
-  return digits.length > 0 ? `user_${digits}` : null;
+  if (normalized.length === 0) return null;
+
+  if (appContext) {
+    return `user_${normalized}_${appContext.toLowerCase()}`;
+  }
+  return `user_${normalized}`;
 };
 
 const stringifyDataPayload = (
@@ -139,9 +152,49 @@ async function acquireDedupeLock(
     );
     return res === "OK";
   } catch (err: unknown) {
-    // Fail open if Redis is briefly unavailable so critical alerts still send
     console.warn("⚠️ Notification dedupe check skipped:", getErrorMessage(err));
     return true;
+  }
+}
+
+async function deactivateDeadTokens(
+  tokens: string[],
+  userId?: string,
+): Promise<void> {
+  if (tokens.length === 0) return;
+  const now = new Date();
+
+  let tableUpdate = db
+    .updateTable("user_fcm_tokens")
+    .set({ is_active: false, updated_at: now })
+    .where("token", "in", tokens);
+
+  if (userId) {
+    tableUpdate = tableUpdate.where("user_id", "=", userId);
+  }
+
+  let legacyUpdate = db
+    .updateTable("users")
+    .set({ fcm_token: null, updated_at: now })
+    .where("fcm_token", "in", tokens);
+
+  if (userId) {
+    legacyUpdate = legacyUpdate.where("id", "=", userId);
+  }
+
+  await Promise.allSettled([tableUpdate.execute(), legacyUpdate.execute()]);
+}
+
+function audienceToAppContext(audience: BroadcastAudience): AppContext | null {
+  switch (audience) {
+    case "CUSTOMER":
+      return "CUSTOMER";
+    case "WORKER":
+      return "WORKER";
+    case "ADMIN":
+      return "ADMINISTRATOR";
+    case "ALL":
+      return null;
   }
 }
 
@@ -150,28 +203,29 @@ async function acquireDedupeLock(
 // ==========================================
 
 /**
- * Dispatches a single deduplicated notification across:
- * 1. PostgreSQL (`notifications`)
- * 2. Socket.io (real-time foreground delivery)
- * 3. Firebase Cloud Messaging (Direct Token -> Topic fallback)
+ * Dispatches a single deduplicated, app-scoped notification across:
+ * 1. PostgreSQL (`notifications` with `app_context`)
+ * 2. Socket.io (app-scoped room `user_${userId}_${appContext}`)
+ * 3. Firebase Cloud Messaging (`user_fcm_tokens` multicast -> app-scoped topic fallback)
  */
 export const notifyUser = async ({
   userId,
   title,
   body,
   type,
+  appContext = null,
   data = {},
   saveToDb = true,
   dedupeKey,
   dedupeTtlSec = 86_400,
   channelId = "klinciti_high_priority",
 }: NotifyUserProps): Promise<boolean> => {
-  const target = userId;
+  const target = appContext ? `${userId}:${appContext}` : userId;
   let currentTargetType: TargetType = "token";
 
   if (dedupeKey) {
     const acquired = await acquireDedupeLock(dedupeKey, dedupeTtlSec);
-    if (!acquired) return true; // Already dispatched within window
+    if (!acquired) return true;
   }
 
   const notificationId =
@@ -183,28 +237,31 @@ export const notifyUser = async ({
     ...data,
     type,
     notificationId,
+    ...(appContext ? { appContext } : {}),
   };
 
   const linkUrl =
     typeof enrichedData.url === "string" ? enrichedData.url : null;
 
   try {
-    // 1. Fetch user first so we never write/emit for a non-existent user
+    // 1. Fetch active user (exclude soft-deleted accounts)
     const user = await db
       .selectFrom("users")
       .where("id", "=", userId)
-      .select(["mobile", "fcm_token"])
+      .where("deleted_at", "is", null)
+      .select(["mobile", "role", "fcm_token"])
       .executeTakeFirst();
 
     if (!user) return false;
 
-    // 2. Save to Database (In-App Notification Bell)
+    // 2. Save to Database (In-App Notification Bell scoped by app_context)
     if (saveToDb) {
       await db
         .insertInto("notifications")
         .values({
           id: notificationId,
           user_id: userId,
+          app_context: appContext,
           title,
           message: body,
           type,
@@ -215,15 +272,22 @@ export const notifyUser = async ({
         .execute();
     }
 
-    // 3. Emit Real-Time Socket Event (with shared notificationId + title)
+    // 3. Emit Real-Time Socket Event strictly to the target app room
     try {
       const io = getIO();
-      sendSystemNotification(io, userId, type, body, {
-        id: notificationId,
-        notificationId,
-        title,
-        ...enrichedData,
-      });
+      sendSystemNotification(
+        io,
+        userId,
+        type,
+        body,
+        {
+          id: notificationId,
+          notificationId,
+          title,
+          ...enrichedData,
+        },
+        appContext,
+      );
     } catch (socketError: unknown) {
       console.warn(
         "⚠️ Socket.io notification skipped:",
@@ -231,7 +295,36 @@ export const notifyUser = async ({
       );
     }
 
-    // 4. Format FCM payload (always carries `type` and `notificationId`)
+    // 4. Fetch active app-scoped tokens from `user_fcm_tokens`
+    let tokenQuery = db
+      .selectFrom("user_fcm_tokens")
+      .select(["token"])
+      .where("user_id", "=", userId)
+      .where("is_active", "=", true);
+
+    if (appContext) {
+      tokenQuery = tokenQuery.where("app_context", "=", appContext);
+    }
+
+    const tokenRows = await tokenQuery.execute();
+    const tokenSet = new Set<string>(
+      tokenRows.map((r) => r.token.trim()).filter(Boolean),
+    );
+
+    // Legacy fallback ONLY if no row exists in user_fcm_tokens and appContext matches legacy user.role
+    if (
+      tokenSet.size === 0 &&
+      user.fcm_token?.trim() &&
+      (!appContext ||
+        user.role === appContext ||
+        (appContext === "ADMINISTRATOR" && user.role === "SUPPORT"))
+    ) {
+      tokenSet.add(user.fcm_token.trim());
+    }
+
+    const activeTokens = Array.from(tokenSet);
+
+    // 5. Format FCM payload
     let fcmResponseId: string | null = null;
     let lastFcmError: string | null = null;
 
@@ -257,37 +350,41 @@ export const notifyUser = async ({
       },
     };
 
-    // 5. Delivery Strategy: Prioritize Direct Token, Fallback to Topic
-    if (user.fcm_token) {
+    // 6. Delivery Strategy: Multicast across all active devices for target app -> app-scoped topic fallback
+    if (activeTokens.length > 0) {
       currentTargetType = "token";
       try {
-        fcmResponseId = await messaging.send({
+        const multicastRes = await messaging.sendEachForMulticast({
+          tokens: activeTokens,
           ...baseFcmConfig,
-          token: user.fcm_token,
         });
+
+        const deadTokens: string[] = [];
+        multicastRes.responses.forEach((resp, idx) => {
+          if (resp.success && resp.messageId && !fcmResponseId) {
+            fcmResponseId = resp.messageId;
+          } else if (!resp.success && resp.error) {
+            lastFcmError = resp.error.message;
+            if (INVALID_TOKEN_CODES.has(resp.error.code)) {
+              deadTokens.push(activeTokens[idx]);
+            }
+          }
+        });
+
+        if (deadTokens.length > 0) {
+          await deactivateDeadTokens(deadTokens, userId);
+        }
       } catch (err: unknown) {
         lastFcmError = getErrorMessage(err);
-        console.error(`❌ Token push failed for user ${userId}:`, lastFcmError);
-
-        const errCode = getFirebaseErrorCode(err);
-        if (
-          errCode === "messaging/invalid-registration-token" ||
-          errCode === "messaging/registration-token-not-registered" ||
-          errCode === "messaging/mismatched-credential"
-        ) {
-          // Only clear if the token hasn't been replaced by a newer login
-          await db
-            .updateTable("users")
-            .set({ fcm_token: null, updated_at: new Date() })
-            .where("id", "=", userId)
-            .where("fcm_token", "=", user.fcm_token)
-            .execute();
-        }
+        console.error(
+          `❌ Multicast push failed for user ${userId} (${appContext ?? "ANY"}):`,
+          lastFcmError,
+        );
       }
     }
 
     if (!fcmResponseId) {
-      const topicName = getUserTopic(user.mobile);
+      const topicName = getUserTopic(user.mobile, appContext);
       if (topicName) {
         currentTargetType = "topic";
         try {
@@ -302,7 +399,7 @@ export const notifyUser = async ({
       }
     }
 
-    // 6. Audit Log (records both SUCCESS and FCM-level FAILED deliveries)
+    // 7. Audit Log
     if (fcmResponseId) {
       await db
         .insertInto("notification_logs")
@@ -359,6 +456,7 @@ export const notifyUser = async ({
 
 /**
  * Fan-out dispatcher for active System Administrators (and optionally Support).
+ * Queries `users.roles` so multi-role staff accounts are included.
  */
 export const notifyAdmins = async ({
   title,
@@ -372,13 +470,14 @@ export const notifyAdmins = async ({
 }: NotifyAdminsProps): Promise<boolean> => {
   try {
     const roles = includeSupport
-      ? (["ADMINISTRATOR", "SUPPORT"] as const)
-      : (["ADMINISTRATOR"] as const);
+      ? ["ADMINISTRATOR", "SUPPORT"]
+      : ["ADMINISTRATOR"];
 
     const admins = await db
       .selectFrom("users")
-      .where("role", "in", roles)
+      .where(sql<boolean>`users.roles && ${roles}::text[]`)
       .where("auth_status", "=", "ACTIVE")
+      .where("deleted_at", "is", null)
       .select(["id"])
       .execute();
 
@@ -391,6 +490,7 @@ export const notifyAdmins = async ({
       admins.map((admin) =>
         notifyUser({
           userId: admin.id,
+          appContext: "ADMINISTRATOR",
           title,
           body,
           type,
@@ -429,41 +529,37 @@ export const broadcastPublicNotification = async (
   const category = params.category ?? "ANNOUNCEMENT";
   const linkUrl = params.deepLink?.trim() || "/";
   const imageUrl = params.imageUrl?.trim() || undefined;
+  const appContext = audienceToAppContext(params.audience);
+
   const payloadData: Record<string, unknown> = {
     type: "INFO",
     category,
     url: linkUrl,
+    ...(appContext ? { appContext } : {}),
     ...(imageUrl ? { imageUrl } : {}),
   };
 
-  // 1. Fetch active users matching audience (for in-app bell & multicast fallback)
-  let usersQuery = db
+  // 1. Fetch active users matching audience via `users.roles` array
+  const targetRoles =
+    params.audience === "CUSTOMER"
+      ? ["CUSTOMER"]
+      : params.audience === "WORKER"
+        ? ["WORKER"]
+        : params.audience === "ADMIN"
+          ? ["ADMINISTRATOR", "SUPPORT"]
+          : ["CUSTOMER", "WORKER"];
+
+  const users = await db
     .selectFrom("users")
-    .select(["id", "fcm_token"])
+    .select(["id"])
     .where("deleted_at", "is", null)
-    .where("auth_status", "=", "ACTIVE");
+    .where("auth_status", "=", "ACTIVE")
+    .where(sql<boolean>`users.roles && ${targetRoles}::text[]`)
+    .execute();
 
-  if (params.audience === "CUSTOMER") {
-    usersQuery = usersQuery.where("role", "=", "CUSTOMER");
-  } else if (params.audience === "WORKER") {
-    usersQuery = usersQuery.where("role", "=", "WORKER");
-  } else if (params.audience === "ADMIN") {
-    usersQuery = usersQuery.where("role", "in", [
-      "ADMINISTRATOR",
-      "SUPPORT",
-    ] as const);
-  } else {
-    // ALL public users = Customers + Workers
-    usersQuery = usersQuery.where("role", "in", [
-      "CUSTOMER",
-      "WORKER",
-    ] as const);
-  }
-
-  const users = await usersQuery.execute();
   let inAppSavedCount = 0;
 
-  // 2. Batch-save in-app notifications (chunks of 500)
+  // 2. Batch-save in-app notifications scoped by app_context (chunks of 500)
   if (params.saveToInApp !== false && users.length > 0) {
     const safeJson = toSafeJson(payloadData);
     for (let i = 0; i < users.length; i += 500) {
@@ -474,6 +570,7 @@ export const broadcastPublicNotification = async (
           chunk.map((u) => ({
             id: randomUUID(),
             user_id: u.id,
+            app_context: appContext,
             title: params.title,
             message: params.body,
             type: "INFO" as NotificationType,
@@ -485,14 +582,17 @@ export const broadcastPublicNotification = async (
       inAppSavedCount += chunk.length;
     }
 
-    // Emit live Socket.io banner to connected users
     try {
       const io = getIO();
       for (const u of users) {
-        sendSystemNotification(io, u.id, "INFO", params.body, {
-          title: params.title,
-          ...payloadData,
-        });
+        sendSystemNotification(
+          io,
+          u.id,
+          "INFO",
+          params.body,
+          { title: params.title, ...payloadData },
+          appContext,
+        );
       }
     } catch {
       // Socket delivery is optional if not initialized
@@ -578,18 +678,32 @@ export const broadcastPublicNotification = async (
       throw err;
     }
   } else {
-    // 3B. Direct Multicast fallback (batches of 500 tokens)
-    const tokenPairs = users
-      .filter((u) => Boolean(u.fcm_token?.trim()))
-      .map((u) => ({ userId: u.id, token: u.fcm_token!.trim() }));
+    // 3B. Direct Multicast fallback from app-scoped `user_fcm_tokens`
+    const targetAppContexts: AppContext[] = appContext
+      ? [appContext]
+      : ["CUSTOMER", "WORKER"];
+
+    const tokenRows = await db
+      .selectFrom("user_fcm_tokens")
+      .innerJoin("users", "users.id", "user_fcm_tokens.user_id")
+      .select(["user_fcm_tokens.token"])
+      .where("user_fcm_tokens.is_active", "=", true)
+      .where("user_fcm_tokens.app_context", "in", targetAppContexts)
+      .where("users.deleted_at", "is", null)
+      .where("users.auth_status", "=", "ACTIVE")
+      .execute();
+
+    const uniqueTokens = Array.from(
+      new Set(tokenRows.map((r) => r.token.trim()).filter(Boolean)),
+    );
 
     const invalidTokens: string[] = [];
 
-    for (let i = 0; i < tokenPairs.length; i += 500) {
-      const batch = tokenPairs.slice(i, i + 500);
+    for (let i = 0; i < uniqueTokens.length; i += 500) {
+      const batch = uniqueTokens.slice(i, i + 500);
       try {
         const res = await messaging.sendEachForMulticast({
-          tokens: batch.map((b) => b.token),
+          tokens: batch,
           ...commonFcmOptions,
         });
 
@@ -597,15 +711,8 @@ export const broadcastPublicNotification = async (
         fcmFailureCount += res.failureCount;
 
         res.responses.forEach((r, idx) => {
-          if (!r.success && r.error) {
-            const code = r.error.code;
-            if (
-              code === "messaging/invalid-registration-token" ||
-              code === "messaging/registration-token-not-registered" ||
-              code === "messaging/mismatched-credential"
-            ) {
-              invalidTokens.push(batch[idx].token);
-            }
+          if (!r.success && r.error && INVALID_TOKEN_CODES.has(r.error.code)) {
+            invalidTokens.push(batch[idx]);
           }
         });
       } catch (err: unknown) {
@@ -618,12 +725,7 @@ export const broadcastPublicNotification = async (
     }
 
     if (invalidTokens.length > 0) {
-      await db
-        .updateTable("users")
-        .set({ fcm_token: null, updated_at: new Date() })
-        .where("fcm_token", "in", invalidTokens)
-        .execute()
-        .catch(() => {});
+      await deactivateDeadTokens(invalidTokens);
     }
 
     await db
@@ -631,11 +733,13 @@ export const broadcastPublicNotification = async (
       .values({
         title: params.title,
         body: params.body,
-        target_type: "topic" as TargetType,
+        target_type: "token" as TargetType,
         target: auditTarget,
         status:
-          fcmSuccessCount > 0 || tokenPairs.length === 0 ? "SUCCESS" : "FAILED",
-        message_id: `multicast:${fcmSuccessCount}/${tokenPairs.length}`,
+          fcmSuccessCount > 0 || uniqueTokens.length === 0
+            ? "SUCCESS"
+            : "FAILED",
+        message_id: `multicast:${fcmSuccessCount}/${uniqueTokens.length}`,
         error_details:
           fcmFailureCount > 0 ? `Failed tokens: ${fcmFailureCount}` : null,
       })
@@ -654,7 +758,7 @@ export const broadcastPublicNotification = async (
 };
 
 // ==========================================
-// COMMISSION DUE & DEBT CAP HELPERS
+// COMMISSION DUE & DEBT CAP HELPERS (STRICTLY WORKER APP)
 // ==========================================
 
 function formatRub(kopeks: number): string {
@@ -699,6 +803,7 @@ export const notifyWorkerCommissionDue = async (params: {
 
   return notifyUser({
     userId: params.workerId,
+    appContext: "WORKER",
     title: templates.title,
     body: templates.body,
     type: params.type ?? "SYSTEM",
@@ -728,6 +833,7 @@ export const notifyWorkerSettlementReceived = async (params: {
 
   return notifyUser({
     userId: params.workerId,
+    appContext: "WORKER",
     title: "Оплата комиссии принята",
     body: `Зачислено ${paidStr} (${params.reference}). ${balanceText}`,
     type: params.type ?? "SYSTEM",
@@ -763,6 +869,7 @@ export const notifyWorkerManualCashPolicy = async (params: {
 
   return notifyUser({
     userId: params.workerId,
+    appContext: "WORKER",
     title,
     body,
     type: params.type ?? "SYSTEM",

@@ -68,18 +68,14 @@ const ALLOWED_FOLDERS: string[] = [
   "kyc/drivers_license",
 ];
 
-export interface PresignedUrlResponse {
-  presignedUrl: string;
-  publicUrl: string;
-  mimeType: string;
-}
+const JOB_COMPLETION_FOLDER_REGEX = /^jobs\/([a-zA-Z0-9_-]+)\/completion$/;
 
 /**
  * Validates and normalizes the target upload folder.
- * Allows exact matches from ALLOWED_FOLDERS or safe `kyc/<subfolder>` paths.
+ * Allows exact matches from ALLOWED_FOLDERS, safe `kyc/<subfolder>` paths,
+ * and `jobs/<entityId>/completion` for job completion proof uploads.
  */
 const normalizeAndValidateFolder = (rawFolder: string): string => {
-  // Strip leading/trailing slashes and collapse duplicate slashes
   const cleaned = rawFolder
     .trim()
     .replace(/^\/+|\/+$/g, "")
@@ -87,16 +83,22 @@ const normalizeAndValidateFolder = (rawFolder: string): string => {
 
   const isExactAllowed = ALLOWED_FOLDERS.includes(cleaned);
   const isKycSubfolder = /^kyc\/[a-zA-Z0-9_-]+$/.test(cleaned);
+  const isJobCompletionSubfolder = JOB_COMPLETION_FOLDER_REGEX.test(cleaned);
 
-  if (!isExactAllowed && !isKycSubfolder) {
+  if (!isExactAllowed && !isKycSubfolder && !isJobCompletionSubfolder) {
     throw new Error(
-      `Invalid upload folder destination "${rawFolder}". Must be one of: ${ALLOWED_FOLDERS.join(", ")}`,
+      `Invalid upload folder destination "${rawFolder}". Must be one of: ${ALLOWED_FOLDERS.join(", ")}, or jobs/<entityId>/completion`,
     );
   }
 
-  // Normalize "avatars" alias to "profileImage" if desired, or keep as-is
   return cleaned;
 };
+
+export interface PresignedUrlResponse {
+  presignedUrl: string;
+  publicUrl: string;
+  mimeType: string;
+}
 
 /**
  * Securely generates a Presigned PUT URL.
@@ -143,10 +145,11 @@ export const generatePresignedUrl = async (
   } else {
     basePath = "users";
   }
-
   // 4. Structure the object key cleanly (no double slashes)
   let objectKey = "";
-  if (
+  if (JOB_COMPLETION_FOLDER_REGEX.test(cleanFolder)) {
+    objectKey = `${basePath}/${userId}/${cleanFolder}/${uniqueId}${ext}`;
+  } else if (
     (cleanFolder === "jobs" || cleanFolder === "disputes") &&
     entityId &&
     entityId.trim().length > 0

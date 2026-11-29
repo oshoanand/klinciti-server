@@ -4,6 +4,7 @@ import { z } from "zod";
 import { db } from "../db/index.js";
 import type { CardRoleContext, PaymentStatus } from "../db/types.js";
 import { verifyAuth, requireRole } from "../middlewares/auth.js";
+import { requireCompletedOAuth } from "../middlewares/require-completed-oauth.js";
 import { notifyUser, notifyAdmins } from "../services/notification.js";
 import { logAuditEvent } from "../services/audit.js";
 import { invalidateKeys, invalidatePattern } from "../libs/redis.js";
@@ -137,10 +138,6 @@ function getErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
-/**
- * Verifies T-Bank E2C webhook SHA-256 Token using the E2C terminal password.
- * Fails closed if the secret is missing or signatures do not match.
- */
 function verifyE2CWebhookToken(payload: Record<string, unknown>): boolean {
   const password = process.env.TINKOFF_E2C_PASSWORD;
   const receivedToken = typeof payload.Token === "string" ? payload.Token : "";
@@ -215,12 +212,13 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
       try {
         const userId = String(req.userId);
         const roleContext: CardRoleContext =
-          req.userRole === "WORKER" ? "WORKER" : "CUSTOMER";
+          (req.activeRole ?? req.userRole) === "WORKER" ? "WORKER" : "CUSTOMER";
 
         const user = await db
           .selectFrom("users")
           .select(["email", "mobile"])
           .where("id", "=", userId)
+          .where("deleted_at", "is", null)
           .executeTakeFirst();
 
         const result = await initiateCardLinking({
@@ -244,7 +242,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
       try {
         const userId = String(req.userId);
         const roleContext: CardRoleContext =
-          req.userRole === "WORKER" ? "WORKER" : "CUSTOMER";
+          (req.activeRole ?? req.userRole) === "WORKER" ? "WORKER" : "CUSTOMER";
 
         const cards = await syncAndListUserCards(userId, roleContext);
         return reply.status(200).send({ data: cards });
@@ -261,12 +259,11 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
       try {
         const userId = String(req.userId);
         const roleContext: CardRoleContext =
-          req.userRole === "WORKER" ? "WORKER" : "CUSTOMER";
+          (req.activeRole ?? req.userRole) === "WORKER" ? "WORKER" : "CUSTOMER";
         const { cardId } = CardIdParamSchema.parse(req.params);
 
         await setDefaultUserCard(userId, roleContext, cardId);
 
-        // Keep customer's profile preference synced to CARD when picking a default card
         if (roleContext === "CUSTOMER") {
           await db
             .updateTable("customers")
@@ -292,7 +289,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
       try {
         const userId = String(req.userId);
         const roleContext: CardRoleContext =
-          req.userRole === "WORKER" ? "WORKER" : "CUSTOMER";
+          (req.activeRole ?? req.userRole) === "WORKER" ? "WORKER" : "CUSTOMER";
         const { cardId } = CardIdParamSchema.parse(req.params);
 
         await unlinkUserCard(userId, roleContext, cardId);
@@ -422,212 +419,232 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
     });
 
     // POST /api/payments/tinkoff/init
-    customerPaymentRoutes.post("/tinkoff/init", async (req, reply) => {
-      try {
-        const customerId = String(req.userId);
-        const parsed = InitSafeDealSchema.parse(req.body);
-        const jobId = parsed.jobId;
-        const selectedCardId = parsed.savedCardId ?? parsed.cardId;
+    customerPaymentRoutes.post(
+      "/tinkoff/init",
+      { preHandler: [requireCompletedOAuth] },
+      async (req, reply) => {
+        try {
+          const customerId = String(req.userId);
+          const parsed = InitSafeDealSchema.parse(req.body);
+          const jobId = parsed.jobId;
+          const selectedCardId = parsed.savedCardId ?? parsed.cardId;
 
-        const job = await db
-          .selectFrom("jobs")
-          .innerJoin("users as c", "jobs.customer_id", "c.id")
-          .innerJoin("users as w", "jobs.worker_id", "w.id")
-          .innerJoin("workers as wp", "jobs.worker_id", "wp.user_id")
-          .select([
-            "jobs.id",
-            "jobs.status",
-            "jobs.payment_status",
-            "jobs.budget",
-            "jobs.description",
-            "jobs.worker_id",
-            "c.email as customer_email",
-            "c.mobile as customer_mobile",
-            "w.name as worker_name",
-            "w.mobile as worker_mobile",
-            "wp.inn as worker_inn",
-          ])
-          .where("jobs.id", "=", jobId)
-          .where("jobs.customer_id", "=", customerId)
-          .executeTakeFirst();
-
-        if (!job) {
-          return reply.status(404).send({ error: "Job not found" });
-        }
-
-        if (!job.worker_id) {
-          return reply
-            .status(400)
-            .send({ error: "Job has no assigned worker" });
-        }
-
-        if (job.status !== "COMPLETED") {
-          return reply.status(400).send({
-            error:
-              "Payment can only be initiated after the worker completes the job",
-          });
-        }
-
-        if (
-          job.payment_status &&
-          SETTLED_JOB_PAYMENT_STATUSES.includes(
-            job.payment_status as PaymentStatus,
-          )
-        ) {
-          return reply.status(400).send({ error: "Job is already paid" });
-        }
-
-        const budgetRub = Number(job.budget);
-        if (!Number.isFinite(budgetRub) || budgetRub <= 0) {
-          return reply
-            .status(400)
-            .send({ error: "Job amount must be greater than 0" });
-        }
-
-        if (!job.worker_inn) {
-          return reply.status(400).send({
-            error:
-              "Assigned worker is missing INN required for 54-FZ agent receipt",
-          });
-        }
-
-        // Validate ownership and active status if customer selected a linked card
-        let validatedCard: { id: string; card_mask: string } | undefined;
-        if (selectedCardId) {
-          validatedCard = await db
-            .selectFrom("saved_payment_methods")
-            .select(["id", "card_mask"])
-            .where("id", "=", selectedCardId)
-            .where("user_id", "=", customerId)
-            .where("role_context", "=", "CUSTOMER")
-            .where("is_active", "=", true)
+          const job = await db
+            .selectFrom("jobs")
+            .innerJoin("users as c", "jobs.customer_id", "c.id")
+            .innerJoin("users as w", "jobs.worker_id", "w.id")
+            .innerJoin("workers as wp", "jobs.worker_id", "wp.user_id")
+            .select([
+              "jobs.id",
+              "jobs.status",
+              "jobs.payment_status",
+              "jobs.worker_cash_confirmed_at",
+              "jobs.budget",
+              "jobs.description",
+              "jobs.worker_id",
+              "c.email as customer_email",
+              "c.mobile as customer_mobile",
+              "w.name as worker_name",
+              "w.mobile as worker_mobile",
+              "wp.inn as worker_inn",
+            ])
+            .where("jobs.id", "=", jobId)
+            .where("jobs.customer_id", "=", customerId)
             .executeTakeFirst();
 
-          if (!validatedCard) {
-            return reply
-              .status(404)
-              .send({ error: "Выбранная карта не найдена или неактивна" });
+          if (!job) {
+            return reply.status(404).send({ error: "Job not found" });
           }
-        }
 
-        const split = calculateSafeDealSplit(budgetRub);
-        const customerKey = await ensureTinkoffCustomer(
-          customerId,
-          "CUSTOMER",
-          job.customer_email,
-          job.customer_mobile,
-        );
+          if (!job.worker_id) {
+            return reply
+              .status(400)
+              .send({ error: "Job has no assigned worker" });
+          }
 
-        const orderId = `job_${job.id}_${Date.now()}`;
+          if (job.worker_id === customerId) {
+            return reply
+              .status(400)
+              .send({ error: "Нельзя оплатить собственный заказ" });
+          }
 
-        // 54-FZ Agent Receipt: Klinciti is taxed ONLY on commission
-        const receipt = buildAgentFiscalReceipt({
-          customerEmail: job.customer_email,
-          customerPhone: job.customer_mobile,
-          jobDescription: job.description,
-          workerName: job.worker_name ?? "Исполнитель Klinciti",
-          workerPhone: job.worker_mobile ?? "",
-          workerInn: job.worker_inn,
-          workerPayoutKopecks: split.workerPayoutKopecks,
-          commissionKopecks: split.commissionKopecks,
-        });
+          if (job.status !== "COMPLETED") {
+            return reply.status(400).send({
+              error:
+                "Payment can only be initiated after the worker completes the job",
+            });
+          }
 
-        const initResponse =
-          await callAcquiringApi<TinkoffAcquiringInitResponse>("Init", {
-            Amount: split.totalKopecks,
-            OrderId: orderId,
-            Description: `Оплата заказа Klinciti #${job.id.slice(0, 8)}`,
-            CustomerKey: customerKey,
-            PayType: "O", // One-stage capture since job is already COMPLETED
-            CreateDealWithType: "NN", // Opens a new Safe Deal on Nominal Account
-            NotificationURL: `${TINKOFF_CONFIG.webhookBaseUrl}/api/payments/tinkoff/webhook`,
-            Receipt: receipt,
-            ...(validatedCard
-              ? {
-                  DATA: {
-                    savedCardId: validatedCard.id,
-                    cardMask: validatedCard.card_mask,
-                  },
-                }
-              : {}),
+          if (
+            job.payment_status &&
+            SETTLED_JOB_PAYMENT_STATUSES.includes(
+              job.payment_status as PaymentStatus,
+            )
+          ) {
+            return reply.status(400).send({ error: "Job is already paid" });
+          }
+
+          if (job.worker_cash_confirmed_at) {
+            return reply.status(400).send({
+              error:
+                "Мастер уже подтвердил получение наличных по этому заказу. Подтвердите оплату наличными в приложении.",
+            });
+          }
+
+          const budgetRub = Number(job.budget);
+          if (!Number.isFinite(budgetRub) || budgetRub <= 0) {
+            return reply
+              .status(400)
+              .send({ error: "Job amount must be greater than 0" });
+          }
+
+          if (!job.worker_inn) {
+            return reply.status(400).send({
+              error:
+                "Assigned worker is missing INN required for 54-FZ agent receipt",
+            });
+          }
+
+          let validatedCard: { id: string; card_mask: string } | undefined;
+          if (selectedCardId) {
+            validatedCard = await db
+              .selectFrom("saved_payment_methods")
+              .select(["id", "card_mask"])
+              .where("id", "=", selectedCardId)
+              .where("user_id", "=", customerId)
+              .where("role_context", "=", "CUSTOMER")
+              .where("is_active", "=", true)
+              .executeTakeFirst();
+
+            if (!validatedCard) {
+              return reply
+                .status(404)
+                .send({ error: "Выбранная карта не найдена или неактивна" });
+            }
+          }
+
+          const split = calculateSafeDealSplit(budgetRub);
+          const customerKey = await ensureTinkoffCustomer(
+            customerId,
+            "CUSTOMER",
+            job.customer_email,
+            job.customer_mobile,
+          );
+
+          const orderId = `job_${job.id}_${Date.now()}`;
+
+          const receipt = buildAgentFiscalReceipt({
+            customerEmail: job.customer_email,
+            customerPhone: job.customer_mobile,
+            jobDescription: job.description,
+            workerName: job.worker_name ?? "Исполнитель Klinciti",
+            workerPhone: job.worker_mobile ?? "",
+            workerInn: job.worker_inn,
+            workerPayoutKopecks: split.workerPayoutKopecks,
+            commissionKopecks: split.commissionKopecks,
           });
 
-        const providerTxId = String(initResponse.PaymentId);
-        const dealId = initResponse.SpAccumulationId
-          ? String(initResponse.SpAccumulationId)
-          : null;
+          const initResponse =
+            await callAcquiringApi<TinkoffAcquiringInitResponse>("Init", {
+              Amount: split.totalKopecks,
+              OrderId: orderId,
+              Description: `Оплата заказа Klinciti #${job.id.slice(0, 8)}`,
+              CustomerKey: customerKey,
+              PayType: "O",
+              CreateDealWithType: "NN",
+              NotificationURL: `${TINKOFF_CONFIG.webhookBaseUrl}/api/payments/tinkoff/webhook`,
+              Receipt: receipt,
+              ...(validatedCard
+                ? {
+                    DATA: {
+                      savedCardId: validatedCard.id,
+                      cardMask: validatedCard.card_mask,
+                    },
+                  }
+                : {}),
+            });
 
-        await db
-          .insertInto("payments")
-          .values({
-            job_id: job.id,
-            customer_id: customerId,
-            worker_id: job.worker_id,
-            amount: split.totalRub,
-            currency: "RUB",
-            platform_fee: split.commissionRub,
-            net_amount: split.workerPayoutRub,
-            commission_rate_bps: split.commissionBps,
-            status: "PENDING",
-            payment_method: "CARD",
-            provider: "TINKOFF_EACQ",
-            provider_tx_id: providerTxId,
-            payment_url: initResponse.PaymentURL,
-            deal_id: dealId,
-            payout_status: "NOT_INITIATED",
-            idempotency_key: orderId,
-          })
-          .execute();
+          const providerTxId = String(initResponse.PaymentId);
+          const dealId = initResponse.SpAccumulationId
+            ? String(initResponse.SpAccumulationId)
+            : null;
 
-        return reply.status(200).send({
-          paymentUrl: initResponse.PaymentURL,
-          paymentId: providerTxId,
-          dealId,
-        });
-      } catch (error: unknown) {
-        if (error instanceof z.ZodError) {
-          return reply.status(400).send({ error: error.issues[0]?.message });
+          await db
+            .insertInto("payments")
+            .values({
+              job_id: job.id,
+              customer_id: customerId,
+              worker_id: job.worker_id,
+              amount: split.totalRub,
+              currency: "RUB",
+              platform_fee: split.commissionRub,
+              net_amount: split.workerPayoutRub,
+              commission_rate_bps: split.commissionBps,
+              status: "PENDING",
+              payment_method: "CARD",
+              provider: "TINKOFF_EACQ",
+              provider_tx_id: providerTxId,
+              payment_url: initResponse.PaymentURL,
+              deal_id: dealId,
+              payout_status: "NOT_INITIATED",
+              idempotency_key: orderId,
+            })
+            .execute();
+
+          return reply.status(200).send({
+            paymentUrl: initResponse.PaymentURL,
+            paymentId: providerTxId,
+            dealId,
+          });
+        } catch (error: unknown) {
+          if (error instanceof z.ZodError) {
+            return reply.status(400).send({ error: error.issues[0]?.message });
+          }
+          req.log.error(error, "Init Safe Deal Payment Error");
+          return reply.status(500).send({
+            error: getErrorMessage(error, "Failed to initialize payment"),
+          });
         }
-        req.log.error(error, "Init Safe Deal Payment Error");
-        return reply.status(500).send({
-          error: getErrorMessage(error, "Failed to initialize payment"),
-        });
-      }
-    });
+      },
+    );
 
     // POST /api/payments/b2b/invoice
-    customerPaymentRoutes.post("/b2b/invoice", async (req, reply) => {
-      try {
-        const customerId = String(req.userId);
-        const body = CreateB2BInvoiceSchema.parse(req.body);
+    customerPaymentRoutes.post(
+      "/b2b/invoice",
+      { preHandler: [requireCompletedOAuth] },
+      async (req, reply) => {
+        try {
+          const customerId = String(req.userId);
+          const body = CreateB2BInvoiceSchema.parse(req.body);
 
-        const invoice = await createB2BInvoiceForJob({
-          ...body,
-          customerId,
-        });
+          const invoice = await createB2BInvoiceForJob({
+            ...body,
+            customerId,
+          });
 
-        await logAuditEvent("B2B_INVOICE_CREATED", {
-          jobId: body.jobId,
-          customerId,
-          paymentId: invoice.paymentId,
-          invoiceNumber: invoice.invoiceNumber,
-          payerInn: body.payerInn,
-          totalRub: invoice.totalRub,
-          commissionRub: invoice.commissionRub,
-          timestamp: new Date().toISOString(),
-        });
+          await logAuditEvent("B2B_INVOICE_CREATED", {
+            jobId: body.jobId,
+            customerId,
+            paymentId: invoice.paymentId,
+            invoiceNumber: invoice.invoiceNumber,
+            payerInn: body.payerInn,
+            totalRub: invoice.totalRub,
+            commissionRub: invoice.commissionRub,
+            timestamp: new Date().toISOString(),
+          });
 
-        return reply.status(201).send({ data: invoice });
-      } catch (error: unknown) {
-        if (error instanceof z.ZodError) {
-          return reply.status(400).send({ error: error.issues[0]?.message });
+          return reply.status(201).send({ data: invoice });
+        } catch (error: unknown) {
+          if (error instanceof z.ZodError) {
+            return reply.status(400).send({ error: error.issues[0]?.message });
+          }
+          req.log.error(error, "Create B2B Invoice Error");
+          return reply.status(400).send({
+            error: getErrorMessage(error, "Failed to create B2B invoice"),
+          });
         }
-        req.log.error(error, "Create B2B Invoice Error");
-        return reply.status(400).send({
-          error: getErrorMessage(error, "Failed to create B2B invoice"),
-        });
-      }
-    });
+      },
+    );
 
     // GET /api/payments/customer/transactions?page=1&limit=10&direction=ALL
     customerPaymentRoutes.get("/customer/transactions", async (req, reply) => {
@@ -867,6 +884,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
 
         await notifyUser({
           userId: result.userId,
+          appContext: result.roleContext,
           title: "Карта привязана",
           body:
             result.roleContext === "WORKER"
@@ -962,7 +980,6 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           });
         }
       } else if (payload.Status === "CONFIRMED") {
-        // Atomic idempotency guard inside transaction prevents duplicate payouts & notifications
         const didTransition = await db.transaction().execute(async (trx) => {
           const now = new Date();
 
@@ -1024,13 +1041,13 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
 
           await notifyUser({
             userId: payment.customer_id,
+            appContext: "CUSTOMER",
             title: "Оплата получена",
             body: "Оплата заказа через Безопасную сделку успешно подтверждена.",
             type: "INFO",
             data: { jobId: payment.job_id, type: "PAYMENT" },
           });
 
-          // Trigger automatic Nominal Account E2C payout to Worker's linked card
           executeNominalAccountPayout(payment.id).catch((err: unknown) => {
             req.log.error(err, "Automated E2C Nominal Account Payout Failed");
             notifyAdmins({
@@ -1067,7 +1084,6 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
 
           if (!updatedPayment) return;
 
-          // Never downgrade a job that was already settled via another card or CASH
           await trx
             .updateTable("jobs")
             .set({
@@ -1088,7 +1104,6 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
       return reply.status(200).send("OK");
     } catch (error: unknown) {
       req.log.error(error, "T-Bank Acquiring Webhook Error");
-      // Always respond 200 "OK" per T-Bank specification to stop retries
       return reply.status(200).send("OK");
     }
   });
@@ -1118,7 +1133,6 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
       }
 
       if (payload.Status === "COMPLETED") {
-        // Atomic idempotency guard prevents duplicate payout notifications
         const transitioned = await db
           .updateTable("payments")
           .set({ payout_status: "PAID_OUT", updated_at: new Date() })
@@ -1140,6 +1154,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           if (payment.worker_id) {
             await notifyUser({
               userId: payment.worker_id,
+              appContext: "WORKER",
               title: "Выплата зачислена",
               body: `На вашу карту переведено ${Number(payment.net_amount).toFixed(0)} ₽ за выполненный заказ.`,
               type: "INFO",

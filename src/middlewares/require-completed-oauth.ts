@@ -26,8 +26,21 @@ export async function markOAuthCompletedInCache(userId: string): Promise<void> {
 }
 
 /**
+ * Call if a user unlinks/changes phone verification status or deletes their account.
+ */
+export async function invalidateOAuthCompletedCache(
+  userId: string,
+): Promise<void> {
+  try {
+    await redis.del(oauthCompletedCacheKey(userId));
+  } catch {
+    // Non-fatal
+  }
+}
+
+/**
  * Fastify preHandler guard.
- * Must run AFTER your JWT `authenticate` preHandler (which sets `req.userId`).
+ * Must run AFTER `verifyAuth` (which sets `req.userId` and `req.activeRole`).
  */
 export async function requireCompletedOAuth(
   req: FastifyRequest,
@@ -36,6 +49,11 @@ export async function requireCompletedOAuth(
   const userId = req.userId ? String(req.userId) : "";
   if (!userId) {
     return reply.status(401).send({ error: "Требуется авторизация" });
+  }
+
+  // Admins bypass customer OAuth onboarding check
+  if (req.activeRole === "ADMINISTRATOR") {
+    return;
   }
 
   // Fast path: already verified as completed in Redis
@@ -50,7 +68,6 @@ export async function requireCompletedOAuth(
     .selectFrom("users")
     .select([
       "id",
-      "role",
       "oauth_completed",
       "mobile",
       "mobile_verified",
@@ -64,7 +81,22 @@ export async function requireCompletedOAuth(
     return reply.status(401).send({ error: "Пользователь не найден" });
   }
 
+  const hasVerifiedMobile = Boolean(user.mobile && user.mobile_verified);
+  const hasAcceptedTerms = Boolean(user.terms_accepted);
+
   if (user.oauth_completed) {
+    await markOAuthCompletedInCache(userId);
+    return;
+  }
+
+  // Auto-heal existing / dual-role users who already verified mobile & accepted terms
+  if (hasVerifiedMobile && hasAcceptedTerms) {
+    await db
+      .updateTable("users")
+      .set({ oauth_completed: true, updated_at: new Date().toISOString() })
+      .where("id", "=", userId)
+      .execute();
+
     await markOAuthCompletedInCache(userId);
     return;
   }
@@ -74,8 +106,8 @@ export async function requireCompletedOAuth(
       "Для создания заявок и оплаты подтвердите номер телефона и примите условия сервиса",
     code: OAUTH_ONBOARDING_REQUIRED_CODE,
     missing: {
-      mobile: !(user.mobile && user.mobile_verified),
-      termsAccepted: !user.terms_accepted,
+      mobile: !hasVerifiedMobile,
+      termsAccepted: !hasAcceptedTerms,
     },
   });
 }

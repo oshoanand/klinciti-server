@@ -10,12 +10,15 @@ import type {
   PaymentTransactionType,
   SavedPaymentMethod,
 } from "../db/types.js";
+import { notifyWorkerSettlementReceived } from "./notification.js";
 import {
   TINKOFF_CONFIG,
   callAcquiringApi,
   callBusinessApi,
   callE2CApi,
 } from "./tinkoff.js";
+import { cashSettingsService } from "./cash-settings.service.js";
+import { workerWalletService } from "./worker-wallet.service.js";
 
 // ========================================================
 // T-BANK RESPONSE INTERFACES
@@ -39,6 +42,29 @@ interface TinkoffE2CInitResponse {
   Status: string;
 }
 
+interface TinkoffAcquiringInitResponse {
+  Success: boolean;
+  ErrorCode?: string;
+  Message?: string;
+  Details?: string;
+  Status?: string;
+  PaymentId: string | number;
+  PaymentURL?: string;
+  OrderId?: string;
+  Amount?: number;
+}
+
+interface TinkoffAcquiringChargeResponse {
+  Success: boolean;
+  ErrorCode?: string;
+  Message?: string;
+  Details?: string;
+  Status?: string;
+  PaymentId?: string | number;
+  OrderId?: string;
+  Amount?: number;
+}
+
 interface TinkoffCancelResponse {
   Success: boolean;
   PaymentId: string | number;
@@ -51,6 +77,9 @@ interface TinkoffB2BInvoiceResponse {
   invoiceId: string;
   pdfUrl: string;
 }
+
+const UUID_REGEX =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 const CUSTOMER_KEY_REGEX =
   /^(customer|worker)_([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
@@ -71,7 +100,11 @@ export function kopecksToRubString(kopecks: number): string {
 }
 
 export function rubToKopecks(rub: string | number): number {
-  return Math.round(Number(rub) * 100);
+  const num = Number(rub);
+  if (!Number.isFinite(num)) {
+    throw new Error(`Invalid ruble amount: ${String(rub)}`);
+  }
+  return Math.round(num * 100);
 }
 
 export function calculateSafeDealSplit(
@@ -82,7 +115,7 @@ export function calculateSafeDealSplit(
   const commissionKopecks = Math.round((totalKopecks * commissionBps) / 10000);
   const workerPayoutKopecks = totalKopecks - commissionKopecks;
 
-  if (totalKopecks <= 0 || workerPayoutKopecks <= 0) {
+  if (totalKopecks <= 0 || commissionKopecks < 0 || workerPayoutKopecks <= 0) {
     throw new Error("Invalid job budget for Safe Deal split");
   }
 
@@ -97,7 +130,7 @@ export function calculateSafeDealSplit(
   };
 }
 
-function formatRussianPhone(phone?: string | null): string {
+function formatRussianPhone(phone?: string | null): string | null {
   const digits = (phone ?? "").replace(/\D/g, "");
   if (digits.length === 11 && digits.startsWith("8")) {
     return `+7${digits.slice(1)}`;
@@ -105,7 +138,10 @@ function formatRussianPhone(phone?: string | null): string {
   if (digits.length === 11 && digits.startsWith("7")) {
     return `+${digits}`;
   }
-  return `+7${digits.slice(-10)}`;
+  if (digits.length === 10) {
+    return `+7${digits}`;
+  }
+  return null;
 }
 
 function detectCardType(pan: string): string | null {
@@ -118,6 +154,14 @@ function detectCardType(pan: string): string | null {
 
 function getCardProvider(roleContext: CardRoleContext): PaymentProvider {
   return roleContext === "CUSTOMER" ? "TINKOFF_EACQ" : "TINKOFF_E2C";
+}
+
+function extractWalletBalanceKopeks(snapshot: unknown): number {
+  if (!snapshot || typeof snapshot !== "object") return 0;
+  const obj = snapshot as Record<string, unknown>;
+  const raw = obj.balance_kopeks ?? obj.balanceKopeks ?? 0;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 // ========================================================
@@ -148,7 +192,6 @@ export async function recordLedgerEntry(params: {
   });
 
   if (params.idempotencyKey) {
-    // Matches partial unique index `uq_payment_tx_idempotency_key`
     await query
       .onConflict((oc) =>
         oc
@@ -163,7 +206,7 @@ export async function recordLedgerEntry(params: {
 }
 
 // ========================================================
-// 3. 54-FZ AGENT RECEIPT BUILDER (TAX ON COMMISSION ONLY)
+// 3. 54-FZ RECEIPT BUILDERS
 // ========================================================
 
 interface AgentReceiptParams {
@@ -183,6 +226,9 @@ interface AgentReceiptParams {
  * - Item 2: Klinciti's platform commission (the ONLY taxable income for Klinciti).
  */
 export function buildAgentFiscalReceipt(params: AgentReceiptParams) {
+  const formattedCustomerPhone = formatRussianPhone(params.customerPhone);
+  const formattedWorkerPhone = formatRussianPhone(params.workerPhone);
+
   const items: Array<Record<string, unknown>> = [
     {
       Name: `Услуга исполнителя: ${params.jobDescription.slice(0, 80)}`,
@@ -196,7 +242,7 @@ export function buildAgentFiscalReceipt(params: AgentReceiptParams) {
         AgentSign: "another",
       },
       SupplierInfo: {
-        Phones: [formatRussianPhone(params.workerPhone)],
+        ...(formattedWorkerPhone ? { Phones: [formattedWorkerPhone] } : {}),
         Name: params.workerName.slice(0, 200),
         Inn: params.workerInn,
       },
@@ -217,11 +263,41 @@ export function buildAgentFiscalReceipt(params: AgentReceiptParams) {
 
   return {
     ...(params.customerEmail ? { Email: params.customerEmail } : {}),
-    ...(params.customerPhone
-      ? { Phone: formatRussianPhone(params.customerPhone) }
-      : {}),
+    ...(formattedCustomerPhone ? { Phone: formattedCustomerPhone } : {}),
     Taxation: TINKOFF_CONFIG.platformTaxSystem,
     Items: items,
+  };
+}
+
+/**
+ * 54-FZ receipt for a worker paying their platform commission debt directly to Klinciti.
+ */
+export function buildCommissionDebtReceipt(params: {
+  workerEmail?: string | null;
+  workerPhone?: string | null;
+  amountKopeks: number;
+  orderId: string;
+}) {
+  const formattedPhone = formatRussianPhone(params.workerPhone);
+  if (!params.workerEmail && !formattedPhone) {
+    return undefined;
+  }
+
+  return {
+    ...(params.workerEmail ? { Email: params.workerEmail } : {}),
+    ...(formattedPhone ? { Phone: formattedPhone } : {}),
+    Taxation: TINKOFF_CONFIG.platformTaxSystem,
+    Items: [
+      {
+        Name: `Комиссия сервиса Klinciti (${params.orderId})`.slice(0, 128),
+        Price: params.amountKopeks,
+        Quantity: 1,
+        Amount: params.amountKopeks,
+        PaymentMethod: "full_payment",
+        PaymentObject: "service",
+        Tax: TINKOFF_CONFIG.platformVat,
+      },
+    ],
   };
 }
 
@@ -229,10 +305,6 @@ export function buildAgentFiscalReceipt(params: AgentReceiptParams) {
 // 4. CARD LINKING (`saved_payment_methods`)
 // ========================================================
 
-/**
- * Parses T-Bank's CustomerKey, verifies it matches the terminal's role context,
- * and idempotently saves the newly linked card into `saved_payment_methods`.
- */
 export async function saveLinkedCardFromWebhook(params: {
   customerKey: string;
   expectedRole: CardRoleContext;
@@ -250,12 +322,11 @@ export async function saveLinkedCardFromWebhook(params: {
     match[1] === "worker" ? "WORKER" : "CUSTOMER";
   const userId = match[2];
 
-  // Prevent cross-terminal spoofing (e.g., Acquiring terminal writing a WORKER card)
+  // Prevent cross-terminal spoofing (e.g., Acquiring terminal writing a WORKER E2C card)
   if (parsedRole !== params.expectedRole) {
     return null;
   }
 
-  // Confirm user exists before writing
   const userExists = await db
     .selectFrom("users")
     .select("id")
@@ -270,12 +341,12 @@ export async function saveLinkedCardFromWebhook(params: {
   const now = new Date();
 
   return await db.transaction().execute(async (trx) => {
-    // Check if the user already has a different active default card for this role
     const existingDefault = await trx
       .selectFrom("saved_payment_methods")
       .select(["id", "token"])
       .where("user_id", "=", userId)
       .where("role_context", "=", parsedRole)
+      .where("provider", "=", params.provider)
       .where("is_active", "=", true)
       .where("is_default", "=", true)
       .executeTakeFirst();
@@ -329,10 +400,11 @@ export async function ensureTinkoffCustomer(
   phone?: string | null,
 ): Promise<string> {
   const customerKey = `${roleContext.toLowerCase()}_${userId}`;
+  const formattedPhone = formatRussianPhone(phone);
   const payload: Record<string, unknown> = {
     CustomerKey: customerKey,
     ...(email ? { Email: email } : {}),
-    ...(phone ? { Phone: formatRussianPhone(phone) } : {}),
+    ...(formattedPhone ? { Phone: formattedPhone } : {}),
   };
 
   try {
@@ -408,7 +480,6 @@ export async function syncAndListUserCards(
           });
     remoteCards = Array.isArray(res) ? res : [];
   } catch {
-    // User has not registered a T-Bank customer key yet
     remoteCards = [];
   }
 
@@ -449,6 +520,7 @@ export async function syncAndListUserCards(
     .selectAll()
     .where("user_id", "=", userId)
     .where("role_context", "=", roleContext)
+    .where("provider", "=", provider)
     .where("is_active", "=", true)
     .orderBy("is_default", "desc")
     .orderBy("created_at", "desc")
@@ -460,6 +532,8 @@ export async function setDefaultUserCard(
   roleContext: CardRoleContext,
   localCardId: string,
 ): Promise<void> {
+  const provider = getCardProvider(roleContext);
+
   await db.transaction().execute(async (trx) => {
     const now = new Date();
 
@@ -468,6 +542,7 @@ export async function setDefaultUserCard(
       .set({ is_default: false, updated_at: now })
       .where("user_id", "=", userId)
       .where("role_context", "=", roleContext)
+      .where("provider", "=", provider)
       .where("is_default", "=", true)
       .execute();
 
@@ -477,6 +552,7 @@ export async function setDefaultUserCard(
       .where("id", "=", localCardId)
       .where("user_id", "=", userId)
       .where("role_context", "=", roleContext)
+      .where("provider", "=", provider)
       .where("is_active", "=", true)
       .returning(["id"])
       .executeTakeFirst();
@@ -510,7 +586,7 @@ export async function unlinkUserCard(
     CardId: card.token,
   };
 
-  if (roleContext === "CUSTOMER") {
+  if (card.provider === "TINKOFF_EACQ") {
     await callAcquiringApi("RemoveCard", payload);
   } else {
     await callE2CApi("RemoveCard", payload);
@@ -563,11 +639,13 @@ export async function executeNominalAccountPayout(paymentId: string): Promise<{
       throw new Error(`Payment ${paymentId} is missing T-Bank DealId`);
     }
 
+    // Strictly select E2C payout card (never EACQ debt-payment card)
     const workerCard = await trx
       .selectFrom("saved_payment_methods")
       .selectAll()
       .where("user_id", "=", payment.worker_id)
       .where("role_context", "=", "WORKER")
+      .where("provider", "=", "TINKOFF_E2C")
       .where("is_active", "=", true)
       .orderBy("is_default", "desc")
       .orderBy("created_at", "desc")
@@ -600,7 +678,6 @@ export async function executeNominalAccountPayout(paymentId: string): Promise<{
   const payoutAmountKopecks = rubToKopecks(payment.net_amount);
 
   try {
-    // Step 1: Initialize E2C payout referencing the Nominal Account DealId
     const initRes = await callE2CApi<TinkoffE2CInitResponse>("Init", {
       OrderId: `payout_${payment.id}_${Date.now()}`,
       CardId: payoutCardToken,
@@ -635,7 +712,6 @@ export async function executeNominalAccountPayout(paymentId: string): Promise<{
       },
     });
 
-    // Step 2: Execute the transfer
     await callE2CApi("Payment", { PaymentId: payoutTxId });
 
     return { skipped: false, payoutTxId };
@@ -719,7 +795,6 @@ export async function createB2BInvoiceForJob(params: {
     .toISOString()
     .split("T")[0];
 
-  // Split invoice into two explicit items to preserve Klinciti's agency tax accounting
   const tbankInvoice = await callBusinessApi<TinkoffB2BInvoiceResponse>(
     "POST",
     "/invoice/send",
@@ -827,7 +902,7 @@ export async function createB2BInvoiceForJob(params: {
 
 export async function initiateRefund(params: {
   paymentId: string;
-  amountRub?: number; // Omit for full refund
+  amountRub?: number;
   reason: string;
   adminUserId: string;
 }): Promise<{
@@ -866,7 +941,6 @@ export async function initiateRefund(params: {
     );
   }
 
-  // Sum previously succeeded/in-flight refunds to prevent over-refunding
   const existingRefunds = await db
     .selectFrom("refunds")
     .select("amount")
@@ -946,14 +1020,16 @@ export async function initiateRefund(params: {
         .where("id", "=", payment.id)
         .execute();
 
-      await trx
-        .updateTable("jobs")
-        .set({
-          payment_status: newPaymentStatus,
-          updated_at: now,
-        })
-        .where("id", "=", payment.job_id)
-        .execute();
+      if (payment.job_id) {
+        await trx
+          .updateTable("jobs")
+          .set({
+            payment_status: newPaymentStatus,
+            updated_at: now,
+          })
+          .where("id", "=", payment.job_id)
+          .execute();
+      }
     });
 
     await recordLedgerEntry({
@@ -1000,4 +1076,376 @@ export async function initiateRefund(params: {
 
     throw err;
   }
+}
+
+// ========================================================
+// 8. WORKER COMMISSION DEBT PAYMENT (ACQUIRING v2)
+// ========================================================
+
+/**
+ * Lists worker's saved Acquiring v2 cards (`RebillId` tokens) usable for
+ * one-tap commission debt payments. Distinct from E2C payout cards.
+ */
+export async function listWorkerDebtPaymentCards(
+  workerId: string,
+): Promise<SavedPaymentMethod[]> {
+  return await db
+    .selectFrom("saved_payment_methods")
+    .selectAll()
+    .where("user_id", "=", workerId)
+    .where("role_context", "=", "WORKER")
+    .where("provider", "=", "TINKOFF_EACQ")
+    .where("is_active", "=", true)
+    .orderBy("is_default", "desc")
+    .orderBy("created_at", "desc")
+    .execute();
+}
+
+/**
+ * Atomic idempotent settlement called by both synchronous Charge
+ * and asynchronous T-Bank Acquiring webhooks.
+ */
+export async function settleConfirmedWorkerDebtPayment(params: {
+  orderId: string;
+  tbankPaymentId: string;
+  paidAmountKopeks: number;
+  rebillId?: string;
+  pan?: string;
+  expDate?: string;
+}) {
+  const cashConfig = await cashSettingsService.getConfig();
+
+  const outcome = await db.transaction().execute(async (trx) => {
+    // ...
+
+    const payment = await trx
+      .selectFrom("worker_debt_payments")
+      .selectAll()
+      .where("order_id", "=", params.orderId)
+      .forUpdate()
+      .executeTakeFirst();
+
+    if (!payment) {
+      return { found: false as const, alreadyConfirmed: false as const };
+    }
+
+    if (payment.status === "CONFIRMED") {
+      return {
+        found: true as const,
+        alreadyConfirmed: true as const,
+        workerId: payment.worker_id,
+        amountKopeks: payment.amount_kopeks,
+        orderId: payment.order_id,
+        walletSnapshot: null,
+      };
+    }
+
+    if (params.paidAmountKopeks !== payment.amount_kopeks) {
+      throw new Error(
+        `Amount mismatch for ${params.orderId}: expected ${payment.amount_kopeks}, got ${params.paidAmountKopeks}`,
+      );
+    }
+
+    const now = new Date();
+
+    await trx
+      .updateTable("worker_debt_payments")
+      .set({
+        status: "CONFIRMED",
+        tbank_payment_id: params.tbankPaymentId,
+        paid_at: now,
+        updated_at: now,
+      })
+      .where("id", "=", payment.id)
+      .execute();
+
+    // Credit worker wallet ledger idempotently
+    const walletSnapshot = await workerWalletService.applyLedgerEntryInTx(
+      trx,
+      {
+        workerId: payment.worker_id,
+        entryType: "DEBT_SETTLEMENT",
+        amountKopeks: payment.amount_kopeks,
+        idempotencyKey: `tbank_debt:${payment.order_id}`,
+        createdBy: payment.worker_id,
+        note: `Оплата комиссии картой (${payment.order_id})`,
+        metadata: {
+          tbankPaymentId: params.tbankPaymentId,
+          orderId: payment.order_id,
+          pan: params.pan ?? null,
+        },
+      },
+      cashConfig,
+    );
+
+    // Save RebillId card in `saved_payment_methods` (provider: TINKOFF_EACQ)
+    const rebillId = params.rebillId;
+    const pan = params.pan;
+    if (payment.save_card && rebillId && pan) {
+      const existingDefault = await trx
+        .selectFrom("saved_payment_methods")
+        .select(["id"])
+        .where("user_id", "=", payment.worker_id)
+        .where("role_context", "=", "WORKER")
+        .where("provider", "=", "TINKOFF_EACQ")
+        .where("is_active", "=", true)
+        .where("is_default", "=", true)
+        .executeTakeFirst();
+
+      const cardType = detectCardType(pan);
+
+      await trx
+        .insertInto("saved_payment_methods")
+        .values({
+          user_id: payment.worker_id,
+          role_context: "WORKER",
+          provider: "TINKOFF_EACQ",
+          provider_customer_key: `worker_debt_${payment.worker_id}`,
+          token: rebillId,
+          card_mask: pan,
+          card_type: cardType,
+          exp_date: params.expDate ?? null,
+          is_default: !existingDefault,
+          is_active: true,
+          updated_at: now,
+        })
+        .onConflict((oc) =>
+          oc
+            .columns(["user_id", "role_context", "provider", "token"])
+            .doUpdateSet({
+              card_mask: pan,
+              card_type: cardType,
+              exp_date: params.expDate ?? null,
+              is_active: true,
+              updated_at: now,
+            }),
+        )
+        .execute();
+    }
+
+    return {
+      found: true as const,
+      alreadyConfirmed: false as const,
+      workerId: payment.worker_id,
+      amountKopeks: payment.amount_kopeks,
+      orderId: payment.order_id,
+      walletSnapshot,
+    };
+  });
+
+  if (outcome.found && !outcome.alreadyConfirmed && outcome.walletSnapshot) {
+    await workerWalletService.publishPostCommitEvents(outcome.walletSnapshot);
+
+    await notifyWorkerSettlementReceived({
+      workerId: outcome.workerId,
+      amountKopeks: outcome.amountKopeks,
+      newBalanceKopeks: extractWalletBalanceKopeks(outcome.walletSnapshot),
+      reference: outcome.orderId,
+    });
+  }
+
+  return outcome;
+}
+
+/**
+ * Initiates a worker commission debt payment via T-Bank Acquiring v2:
+ * - Linked card (`cardId` provided): Init + Charge via stored `RebillId`
+ * - New card (`cardId` omitted): Init (with `Recurrent: "Y"` if `saveCard`) -> returns `paymentUrl`
+ */
+export async function initiateWorkerDebtPayment(params: {
+  workerId: string;
+  amountKopeks: number;
+  cardId?: string;
+  saveCard: boolean;
+}) {
+  const [worker, wallet] = await Promise.all([
+    db
+      .selectFrom("users")
+      .select(["id", "email", "mobile"])
+      .where("id", "=", params.workerId)
+      .executeTakeFirst(),
+    db
+      .selectFrom("worker_wallets")
+      .select(["worker_id", "balance_kopeks"])
+      .where("worker_id", "=", params.workerId)
+      .executeTakeFirst(),
+  ]);
+
+  if (!worker) {
+    throw new Error("Исполнитель не найден");
+  }
+
+  const balanceKopeks = wallet ? Number(wallet.balance_kopeks) : 0;
+  const currentDebtKopeks =
+    Number.isFinite(balanceKopeks) && balanceKopeks < 0 ? -balanceKopeks : 0;
+
+  if (currentDebtKopeks <= 0) {
+    throw new Error("У вас нет задолженности по комиссии");
+  }
+
+  if (params.amountKopeks < 100) {
+    throw new Error("Минимальная сумма оплаты — 1 ₽");
+  }
+
+  if (params.amountKopeks > currentDebtKopeks) {
+    throw new Error(
+      `Сумма оплаты превышает текущую задолженность (${kopecksToRubString(currentDebtKopeks)} ₽)`,
+    );
+  }
+
+  // Look up linked EACQ card (`RebillId` stored in `token`), avoiding UUID cast errors on non-UUID tokens
+  let rebillId: string | null = null;
+  const requestedCardId = params.cardId?.trim();
+  if (requestedCardId) {
+    const isUuid = UUID_REGEX.test(requestedCardId);
+    const savedCard = await db
+      .selectFrom("saved_payment_methods")
+      .select(["id", "token"])
+      .where("user_id", "=", params.workerId)
+      .where("role_context", "=", "WORKER")
+      .where("provider", "=", "TINKOFF_EACQ")
+      .where("is_active", "=", true)
+      .where((eb) =>
+        isUuid
+          ? eb.or([
+              eb("id", "=", requestedCardId),
+              eb("token", "=", requestedCardId),
+            ])
+          : eb("token", "=", requestedCardId),
+      )
+      .executeTakeFirst();
+
+    if (!savedCard) {
+      throw new Error("Выбранная карта для оплаты не найдена");
+    }
+    rebillId = savedCard.token;
+  }
+
+  const paymentRowId = randomUUID();
+  const orderId = `wdebt_${paymentRowId.replace(/-/g, "").slice(0, 24)}`;
+  const customerKey = `worker_debt_${params.workerId}`;
+  const receipt = buildCommissionDebtReceipt({
+    workerEmail: worker.email,
+    workerPhone: worker.mobile,
+    amountKopeks: params.amountKopeks,
+    orderId,
+  });
+
+  await db
+    .insertInto("worker_debt_payments")
+    .values({
+      id: paymentRowId,
+      worker_id: params.workerId,
+      order_id: orderId,
+      amount_kopeks: params.amountKopeks,
+      card_id: requestedCardId ?? null,
+      save_card: !requestedCardId && params.saveCard,
+      status: "NEW",
+    })
+    .execute();
+
+  let initRes: TinkoffAcquiringInitResponse;
+  try {
+    initRes = await callAcquiringApi<TinkoffAcquiringInitResponse>("Init", {
+      Amount: params.amountKopeks,
+      OrderId: orderId,
+      Description: `Погашение комиссии Klinciti (${orderId})`,
+      CustomerKey: customerKey,
+      PayType: "O",
+      ...(!requestedCardId && params.saveCard ? { Recurrent: "Y" } : {}),
+      NotificationURL: `${TINKOFF_CONFIG.webhookBaseUrl}/api/payments/tinkoff/worker-debt-webhook`,
+      ...(TINKOFF_CONFIG.successUrl
+        ? { SuccessURL: TINKOFF_CONFIG.successUrl }
+        : {}),
+      ...(TINKOFF_CONFIG.failUrl ? { FailURL: TINKOFF_CONFIG.failUrl } : {}),
+      ...(receipt ? { Receipt: receipt } : {}),
+      DATA: {
+        workerId: params.workerId,
+        purpose: "WORKER_DEBT_SETTLEMENT",
+      },
+    });
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    await db
+      .updateTable("worker_debt_payments")
+      .set({
+        status: "FAILED",
+        error_message: errMsg,
+        updated_at: new Date(),
+      })
+      .where("id", "=", paymentRowId)
+      .execute();
+    throw err;
+  }
+
+  const tbankPaymentId = String(initRes.PaymentId);
+
+  await db
+    .updateTable("worker_debt_payments")
+    .set({
+      tbank_payment_id: tbankPaymentId,
+      payment_url: initRes.PaymentURL ?? null,
+      updated_at: new Date(),
+    })
+    .where("id", "=", paymentRowId)
+    .execute();
+
+  // Linked card path: execute Charge with stored RebillId
+  if (rebillId) {
+    try {
+      const chargeRes = await callAcquiringApi<TinkoffAcquiringChargeResponse>(
+        "Charge",
+        {
+          PaymentId: tbankPaymentId,
+          RebillId: rebillId,
+        },
+      );
+
+      if (chargeRes.Status === "CONFIRMED") {
+        const settled = await settleConfirmedWorkerDebtPayment({
+          orderId,
+          tbankPaymentId,
+          paidAmountKopeks: params.amountKopeks,
+        });
+
+        return {
+          message: "Задолженность по комиссии успешно оплачена",
+          status: "CONFIRMED",
+          paymentId: tbankPaymentId,
+          paymentUrl: null,
+          wallet: settled.found ? settled.walletSnapshot : null,
+        };
+      }
+    } catch (err: unknown) {
+      // If Charge fails (e.g. bank requires 3-DS) and PaymentURL exists, let worker finish in browser
+      if (initRes.PaymentURL) {
+        return {
+          message: "Подтвердите оплату на странице банка",
+          status: "NEW",
+          paymentId: tbankPaymentId,
+          paymentUrl: initRes.PaymentURL,
+          wallet: null,
+        };
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      await db
+        .updateTable("worker_debt_payments")
+        .set({
+          status: "FAILED",
+          error_message: errMsg,
+          updated_at: new Date(),
+        })
+        .where("id", "=", paymentRowId)
+        .execute();
+      throw err;
+    }
+  }
+
+  return {
+    message: "Перейдите на страницу банка для завершения оплаты",
+    status: initRes.Status || "NEW",
+    paymentId: tbankPaymentId,
+    paymentUrl: initRes.PaymentURL ?? null,
+    wallet: null,
+  };
 }

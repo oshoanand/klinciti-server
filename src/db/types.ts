@@ -62,6 +62,8 @@ export type NumericColumn = ColumnType<
 >;
 
 export type UserRole = "ADMINISTRATOR" | "CUSTOMER" | "WORKER" | "SUPPORT";
+export type AppContext = "CUSTOMER" | "WORKER" | "ADMINISTRATOR";
+export type DevicePlatform = "android" | "ios" | "web";
 export type Gender = "MALE" | "FEMALE" | "OTHER";
 export type AuthStatus = "PENDING" | "ACTIVE" | "BLOCKED" | "DELETED";
 export type ModerationStatus =
@@ -86,6 +88,13 @@ export type NotificationType =
   | "PROMO"
   | "SYSTEM"
   | "CHAT_FCM";
+
+export type WorkerDebtPaymentStatus =
+  | "NEW"
+  | "AUTHORIZED"
+  | "CONFIRMED"
+  | "FAILED"
+  | "CANCELED";
 
 export type TargetType = "token" | "topic" | "FCM" | "EMAIL" | "SMS";
 
@@ -183,13 +192,13 @@ export interface GarbageDisposerDatabase {
   accounts: AccountTable;
   sessions: SessionTable;
   verification_tokens: VerificationTokenTable;
+  user_fcm_tokens: UserFcmTokensTable;
 
   // Chat
   chat_sessions: ChatSessionTable;
   chat_messages: ChatMessageTable;
 
   // Notifications
-
   notifications: NotificationTable;
   notification_logs: NotificationLogTable;
 
@@ -202,6 +211,8 @@ export interface GarbageDisposerDatabase {
   payment_transactions: PaymentTransactionsTable;
   refunds: RefundsTable;
   saved_payment_methods: SavedPaymentMethodsTable;
+
+  worker_debt_payments: WorkerDebtPaymentsTable;
 
   platform_finance_settings: PlatformFinanceSettingsTable;
 
@@ -223,13 +234,17 @@ export interface UsersTable {
   name: string | null;
   password: string | null;
   image: string | null;
+  /** Legacy primary role (kept for backwards compatibility) */
   role: UserRole;
+  /** Unified multi-role capabilities: e.g. ["CUSTOMER", "WORKER"] */
+  roles: ColumnType<UserRole[], UserRole[] | undefined, UserRole[]>;
 
   email_verified: NullableTimestamp;
   mobile_verified: NullableTimestamp;
   terms_accepted: Generated<boolean>;
 
   auth_status: Generated<AuthStatus>;
+  /** Legacy single token (superseded by user_fcm_tokens per app_context) */
   fcm_token: string | null;
   oauth_completed: Generated<boolean>;
   auth_provider: Generated<string>;
@@ -238,6 +253,19 @@ export interface UsersTable {
   created_at: Generated<Timestamp>;
   updated_at: NullableTimestamp;
   deleted_at: NullableTimestamp;
+}
+
+export interface UserFcmTokensTable {
+  id: Generated<string>;
+  user_id: string; // FK to users.id
+  app_context: AppContext; // 'CUSTOMER' | 'WORKER' | 'ADMINISTRATOR'
+  token: string;
+  platform: NullableColumn<DevicePlatform>;
+  device_id: NullableColumn<string>;
+  is_active: Generated<boolean>;
+  last_used_at: Timestamp;
+  created_at: Timestamp;
+  updated_at: Timestamp;
 }
 
 export interface CustomerProfileTable {
@@ -283,12 +311,12 @@ export interface WorkerProfileTable {
   date_of_birth: NullableTimestamp;
   gender: Gender | null;
 
-  //  Legal Identity fields
+  // Legal Identity fields
   legal_type: string | null; // 'SELF_EMPLOYED', 'IP', 'OOO'
   inn: string | null; // 10 or 12 digits
   company_name: string | null;
 
-  // New Banking & Financial fields
+  // Banking & Financial fields
   bank_name: string | null;
   bank_bik: string | null; // 9 digits
   checking_account: string | null; // 20 digits
@@ -297,6 +325,9 @@ export interface WorkerProfileTable {
   tax_id: string | null;
   payout_details: string | null;
   moderation_status: Generated<ModerationStatus>;
+  /** True once the worker finishes initial onboarding (independent of admin KYC approval) */
+  onboarding_completed: Generated<boolean>;
+  onboarding_completed_at: NullableTimestamp;
   rejection_reason: string | null;
   rating: Generated<number>;
   payout_blocked: Generated<boolean>;
@@ -458,6 +489,8 @@ export interface ChatMessageTable {
 export interface NotificationTable {
   id: Generated<string>;
   user_id: string;
+  /** Target app inbox ('CUSTOMER' | 'WORKER' | 'ADMINISTRATOR'); null = visible in all */
+  app_context: NullableColumn<AppContext>;
   title: string;
   message: string;
   type: NotificationType;
@@ -555,7 +588,7 @@ export interface PaymentsTable {
 
   payout_blocked: Generated<boolean>;
   payout_block_reason: NullableColumn<string>;
-  payout_scheduled_for: NullableColumn<Timestamp>;
+  payout_scheduled_for: NullableTimestamp;
 
   // B2B Invoice fields for IP / OOO customers
   invoice_number: string | null;
@@ -614,6 +647,31 @@ export interface SavedPaymentMethodsTable {
   exp_date: string | null; // e.g. "1228"
   is_default: Generated<boolean>;
   is_active: Generated<boolean>;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+}
+
+export interface WorkerDebtPaymentsTable {
+  id: Generated<string>;
+  worker_id: string;
+  order_id: string;
+  tbank_payment_id: NullableColumn<string>;
+  amount_kopeks: number;
+  card_id: NullableColumn<string>;
+  save_card: Generated<boolean>;
+  status: ColumnType<
+    WorkerDebtPaymentStatus,
+    WorkerDebtPaymentStatus | undefined,
+    WorkerDebtPaymentStatus
+  >;
+  payment_url: NullableColumn<string>;
+  error_code: NullableColumn<string>;
+  error_message: NullableColumn<string>;
+  paid_at: ColumnType<
+    Date | null,
+    Date | string | null | undefined,
+    Date | string | null
+  >;
   created_at: Timestamp;
   updated_at: Timestamp;
 }
@@ -682,6 +740,22 @@ export interface SystemSettingsTable {
 // ========================================================
 // CONVENIENCE ENTITY TYPES
 // ========================================================
+export type User = Selectable<UsersTable>;
+export type NewUser = Insertable<UsersTable>;
+export type UserUpdate = Updateable<UsersTable>;
+
+export type UserFcmToken = Selectable<UserFcmTokensTable>;
+export type NewUserFcmToken = Insertable<UserFcmTokensTable>;
+export type UserFcmTokenUpdate = Updateable<UserFcmTokensTable>;
+
+export type CustomerProfile = Selectable<CustomerProfileTable>;
+export type NewCustomerProfile = Insertable<CustomerProfileTable>;
+export type CustomerProfileUpdate = Updateable<CustomerProfileTable>;
+
+export type WorkerProfile = Selectable<WorkerProfileTable>;
+export type NewWorkerProfile = Insertable<WorkerProfileTable>;
+export type WorkerProfileUpdate = Updateable<WorkerProfileTable>;
+
 export type Payment = Selectable<PaymentsTable>;
 export type NewPayment = Insertable<PaymentsTable>;
 export type PaymentUpdate = Updateable<PaymentsTable>;
@@ -717,3 +791,7 @@ export type WorkerWalletUpdate = Updateable<WorkerWalletsTable>;
 
 export type WorkerWalletLedgerEntry = Selectable<WorkerWalletLedgerTable>;
 export type NewWorkerWalletLedgerEntry = Insertable<WorkerWalletLedgerTable>;
+
+export type WorkerDebtPayment = Selectable<WorkerDebtPaymentsTable>;
+export type NewWorkerDebtPayment = Insertable<WorkerDebtPaymentsTable>;
+export type WorkerDebtPaymentUpdate = Updateable<WorkerDebtPaymentsTable>;

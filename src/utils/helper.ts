@@ -10,18 +10,29 @@ export const generateOTP = (): string =>
   crypto.randomInt(100000, 1000000).toString();
 
 export const validateIdentifier = (val: string): boolean => {
-  const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val);
-  if (isEmail) return true;
-  const cleanedPhone = val.replace(/[\s\-\(\)\+]/g, "");
-  // Allows 11-digit Russian numbers starting with 7 or 8
-  return /^(7|8)\d{10}$/.test(cleanedPhone);
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+
+  if (trimmed.includes("@")) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
+  }
+
+  const digits = trimmed.replace(/\D/g, "");
+  // Allows 10-digit mobile numbers (9XXXXXXXXX) or 11-digit Russian numbers (7/8XXXXXXXXXX)
+  if (digits.length === 10) return true;
+  return /^(7|8)\d{10}$/.test(digits);
 };
 
 export const normalizeIdentifier = (identifier: string): string => {
-  if (identifier.includes("@")) return identifier.trim().toLowerCase();
-  let cleaned = identifier.replace(/[\s\-\(\)\+]/g, "");
-  if (cleaned.startsWith("8")) cleaned = "7" + cleaned.slice(1);
-  return cleaned;
+  const trimmed = identifier.trim();
+  if (trimmed.includes("@")) return trimmed.toLowerCase();
+
+  const digits = trimmed.replace(/\D/g, "");
+  if (digits.length === 10) return `7${digits}`;
+  if (digits.length === 11 && digits.startsWith("8")) {
+    return `7${digits.slice(1)}`;
+  }
+  return digits;
 };
 
 // Unified OTP dispatcher (Email via mailer, Mobile via sms-gate.app)
@@ -31,6 +42,13 @@ export const dispatchOTP = async (
   otp: string,
 ): Promise<void> => {
   if (isEmail) {
+    if (
+      process.env.EMAIL_MOCK_MODE === "true" &&
+      process.env.NODE_ENV !== "production"
+    ) {
+      console.log(`[EMAIL MOCK] OTP ${otp} -> ${target}`);
+      return;
+    }
     await sendOTPtoEmail(target, otp);
   } else {
     await sendOTPtoMobile(target, otp);

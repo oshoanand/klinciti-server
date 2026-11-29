@@ -1,4 +1,5 @@
 import { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
+import crypto from "node:crypto";
 import { z } from "zod";
 import { sql } from "kysely";
 import { db } from "../db/index.js";
@@ -13,6 +14,15 @@ import { generatePresignedUrl } from "../libs/minio.js";
 import { notifyAdmins, notifyUser } from "../services/notification.js";
 import { generateOTP, dispatchOTP } from "../utils/helper.js";
 
+const MAX_OTP_ATTEMPTS = 5;
+
+function timingSafeOtpMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 // ========================================================
 // SCHEMAS
 // ========================================================
@@ -22,9 +32,9 @@ const Step2ProfessionalSchema = z
     legalType: z.enum(["SELF_EMPLOYED", "IP", "OOO"]),
     inn: z
       .string()
-      .min(10, "ИНН должен содержать минимум 10 цифр")
-      .max(12, "Максимальная длина ИНН 12 цифр"),
-    companyName: z.string().optional().nullable(),
+      .trim()
+      .regex(/^\d{10}(\d{2})?$/, "ИНН должен содержать 10 или 12 цифр"),
+    companyName: z.string().trim().optional().nullable(),
     city: z.string().trim().min(1, "Укажите город"),
     address: z.string().trim().min(1, "Укажите адрес проживания"),
     hasVehicle: z.boolean().default(false),
@@ -36,12 +46,10 @@ const Step2ProfessionalSchema = z
       (val) => (val === "" || val === null ? undefined : String(val).trim()),
       z.string().optional().nullable(),
     ),
-
     experience: z
       .union([z.string(), z.number()])
       .transform((val) => String(val).trim())
       .refine((val) => val.length > 0, "Укажите опыт работы"),
-
     description: z.preprocess(
       (val) =>
         val === null || val === undefined || String(val).trim() === ""
@@ -174,7 +182,7 @@ const UpdateProfileSchema = z.object({
       .nullable()
       .optional(),
   ),
-  gender: z.enum(["MALE", "FEMALE"]).nullable().optional(),
+  gender: z.enum(["MALE", "FEMALE", "OTHER"]).nullable().optional(),
   image: z.string().url().nullable().optional(),
   backgroundImage: z.string().url().nullable().optional(),
   categoryIds: z.array(z.string().min(1)).optional(),
@@ -182,9 +190,8 @@ const UpdateProfileSchema = z.object({
   legalType: z.enum(["SELF_EMPLOYED", "IP", "OOO"]).optional(),
   inn: z
     .string()
-    .refine((val) => val.length === 10 || val.length === 12, {
-      message: "ИНН должен содержать 10 или 12 цифр",
-    })
+    .trim()
+    .regex(/^\d{10}(\d{2})?$/, "ИНН должен содержать 10 или 12 цифр")
     .optional()
     .nullable(),
   companyName: z.string().optional().nullable(),
@@ -222,10 +229,12 @@ const UpdateModStatusSchema = z.object({
 });
 
 const AdminWorkerListQuerySchema = z.object({
-  page: z.string().regex(/^\d+$/).default("1"),
-  limit: z.string().regex(/^\d+$/).default("20"),
-  authStatus: z.string().optional(),
-  moderationStatus: z.string().optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+  authStatus: z.enum(["PENDING", "ACTIVE", "BLOCKED", "DELETED"]).optional(),
+  moderationStatus: z
+    .enum(["INCOMPLETE", "PENDING", "APPROVED", "REJECTED"])
+    .optional(),
 });
 
 const VerifyProfileContactSchema = z.object({
@@ -254,19 +263,98 @@ class HttpError extends Error {
   }
 }
 
+function normalizeContactTarget(
+  type: "EMAIL" | "MOBILE",
+  target: string,
+): string {
+  const trimmed = target.trim();
+  if (type === "EMAIL") return trimmed.toLowerCase();
+  let digits = trimmed.replace(/\D/g, "");
+  if (digits.length === 10) digits = "7" + digits;
+  else if (digits.length === 11 && digits.startsWith("8")) {
+    digits = "7" + digits.slice(1);
+  }
+  return digits;
+}
+
 export default async function workerRoutes(fastify: FastifyInstance) {
+  // ========================================================
+  // SHARED WORKER / ADMIN ROUTE: IMMUTABLE LEDGER HISTORY
+  // Registered outside role-restricted sub-plugins so both WORKER & ADMIN can access
+  // ========================================================
+  fastify.get(
+    "/:workerId/ledger",
+    {
+      preHandler: [
+        verifyAuth,
+        requireRole(["WORKER", "ADMINISTRATOR", "SUPPORT"]),
+      ],
+    },
+    async (req: FastifyRequest, reply: FastifyReply) => {
+      try {
+        const requesterId = String(req.userId);
+        const { workerId } = WorkerIdParamSchema.parse(req.params);
+        const activeRole = req.activeRole ?? req.userRole;
+        const isAdmin =
+          activeRole === "ADMINISTRATOR" || activeRole === "SUPPORT";
+
+        if (!isAdmin && requesterId !== workerId) {
+          throw new HttpError(403, "Доступ запрещен");
+        }
+
+        const [wallet, entries] = await Promise.all([
+          db
+            .selectFrom("worker_wallets")
+            .selectAll()
+            .where("worker_id", "=", workerId)
+            .executeTakeFirst(),
+          db
+            .selectFrom("worker_wallet_ledger")
+            .selectAll()
+            .where("worker_id", "=", workerId)
+            .orderBy("created_at", "desc")
+            .limit(100)
+            .execute(),
+        ]);
+
+        return reply.status(200).send({
+          wallet: wallet ?? {
+            worker_id: workerId,
+            balance_kopeks: "0",
+            debt_limit_kopeks: "-300000",
+            can_accept_cash: true,
+            manual_cash_ban: false,
+            debt_blocked_at: null,
+          },
+          entries,
+        });
+      } catch (error: unknown) {
+        if (error instanceof HttpError) {
+          return reply.status(error.statusCode).send({ error: error.message });
+        }
+        if (error instanceof z.ZodError) {
+          return reply.status(400).send({
+            error: "Некорректный ID исполнителя",
+            details: error.issues[0]?.message,
+          });
+        }
+        req.log.error(error, "Worker Ledger Error");
+        return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
+      }
+    },
+  );
+
   // ========================================================
   // WORKER CONTROL (Routes accessed by Worker)
   // ========================================================
-
-  fastify.register(async function (workerRoutes) {
-    workerRoutes.addHook("preHandler", verifyAuth);
-    workerRoutes.addHook("preHandler", requireRole(["WORKER"]));
+  fastify.register(async function (workerOnlyRoutes) {
+    workerOnlyRoutes.addHook("preHandler", verifyAuth);
+    workerOnlyRoutes.addHook("preHandler", requireRole(["WORKER"]));
 
     // --------------------------------------------------------
-    // GET /profile : Returns Full Worker Profile
+    // GET /profile : Returns Full Worker Profile (preserves users.id)
     // --------------------------------------------------------
-    workerRoutes.get(
+    workerOnlyRoutes.get(
       "/profile",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
@@ -275,8 +363,20 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           const [user, worker, categories] = await Promise.all([
             db
               .selectFrom("users")
-              .select(["id", "email", "mobile", "name", "image", "auth_status"])
+              .select([
+                "id",
+                "email",
+                "mobile",
+                "name",
+                "image",
+                "role",
+                "roles",
+                "auth_status",
+                "email_verified",
+                "mobile_verified",
+              ])
               .where("id", "=", userId)
+              .where("deleted_at", "is", null)
               .executeTakeFirst(),
 
             db
@@ -296,21 +396,27 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             return reply.status(404).send({ error: "Профиль не найден" });
           }
 
+          const { id: workerProfileId, ...workerFields } = worker;
+
           return reply.status(200).send({
+            ...workerFields,
             ...user,
-            ...worker,
+            id: user.id,
+            workerProfileId,
+            activeRole: "WORKER",
             categoryIds: categories.map((c) => c.category_id),
           });
-        } catch (error: any) {
+        } catch (error: unknown) {
           req.log.error(error, "Get Worker Profile Error");
           return reply.status(500).send({ error: "Ошибка загрузки профиля" });
         }
       },
     );
+
     // --------------------------------------------------------
     // PATCH /profile : Updates Worker Profile
     // --------------------------------------------------------
-    workerRoutes.patch<{ Body: z.infer<typeof UpdateProfileSchema> }>(
+    workerOnlyRoutes.patch<{ Body: z.infer<typeof UpdateProfileSchema> }>(
       "/profile",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
@@ -318,11 +424,13 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           const data = UpdateProfileSchema.parse(req.body);
 
           await db.transaction().execute(async (tx) => {
-            // 1. Update `users` table if name or avatar changed
-            const userUpdate: Record<string, any> = {};
+            const userUpdate: Record<string, unknown> = {};
 
-            if (data.firstName !== undefined || data.lastName !== undefined) {
-              // We need the existing name parts if one is missing from the payload
+            if (
+              data.firstName !== undefined ||
+              data.lastName !== undefined ||
+              data.middleName !== undefined
+            ) {
               const existingWorker = await tx
                 .selectFrom("workers")
                 .select(["first_name", "last_name", "middle_name"])
@@ -336,7 +444,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
                   : (existingWorker?.middle_name ?? "");
               const lName = data.lastName ?? existingWorker?.last_name ?? "";
 
-              userUpdate.name = [fName, mName, lName]
+              userUpdate.name = [lName, fName, mName]
                 .filter(Boolean)
                 .join(" ")
                 .trim();
@@ -347,6 +455,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             }
 
             if (Object.keys(userUpdate).length > 0) {
+              userUpdate.updated_at = new Date();
               await tx
                 .updateTable("users")
                 .set(userUpdate)
@@ -354,10 +463,8 @@ export default async function workerRoutes(fastify: FastifyInstance) {
                 .execute();
             }
 
-            // 2. Update `workers` table (Identity, Professional, Legal, Financial)
-            const workerUpdate: Record<string, any> = {};
+            const workerUpdate: Record<string, unknown> = {};
 
-            // Identity
             if (data.firstName !== undefined)
               workerUpdate.first_name = data.firstName;
             if (data.middleName !== undefined)
@@ -368,7 +475,6 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             if (data.backgroundImage !== undefined)
               workerUpdate.background_image = data.backgroundImage;
 
-            // Legal & Banking
             if (data.legalType !== undefined)
               workerUpdate.legal_type = data.legalType;
             if (data.inn !== undefined) workerUpdate.inn = data.inn;
@@ -383,7 +489,6 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             if (data.correspondentAccount !== undefined)
               workerUpdate.correspondent_account = data.correspondentAccount;
 
-            // Professional & Vehicle
             if (data.city !== undefined) workerUpdate.city = data.city;
             if (data.address !== undefined) workerUpdate.address = data.address;
             if (data.experience !== undefined)
@@ -414,7 +519,6 @@ export default async function workerRoutes(fastify: FastifyInstance) {
                 .execute();
             }
 
-            // 3. Update `worker_categories` if provided
             if (data.categoryIds !== undefined) {
               const uniqueCategoryIds = Array.from(new Set(data.categoryIds));
               await tx
@@ -436,7 +540,6 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             }
           });
 
-          // Invalidate caching so Admin Dashboard, Maps, and Profile fetch fresh data
           await Promise.all([
             invalidateKeys(`worker:${userId}`),
             invalidatePattern("workers:admin:*"),
@@ -445,7 +548,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           return reply
             .status(200)
             .send({ message: "Профиль успешно обновлен" });
-        } catch (error: any) {
+        } catch (error: unknown) {
           if (error instanceof z.ZodError) {
             return reply.status(400).send({
               error: error.issues[0]?.message || "Ошибка валидации данных",
@@ -461,7 +564,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
     // --------------------------------------------------------
     // GET /onboarding/status : Single Source of Truth
     // --------------------------------------------------------
-    workerRoutes.get(
+    workerOnlyRoutes.get(
       "/onboarding/status",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
@@ -480,6 +583,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
               "tax_id",
               "payout_details",
               "moderation_status",
+              "onboarding_completed",
               "rejection_reason",
             ])
             .where("user_id", "=", userId)
@@ -489,6 +593,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             return reply.status(200).send({
               currentStep: 2,
               onboardingStep: 2,
+              onboardingCompleted: false,
               moderationStatus: "INCOMPLETE",
               rejectionReason: null,
             });
@@ -516,8 +621,6 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           if (step2Done) currentStep = 3;
           if (step2Done && step3Done) currentStep = 4;
 
-          // If Step 2 or Step 3 is not yet filled, always report "INCOMPLETE"
-          // even if the DB column default is 'PENDING'
           let moderationStatus: string =
             worker.moderation_status || "INCOMPLETE";
           if (!step2Done || !step3Done) {
@@ -534,13 +637,20 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             currentStep = 5;
           }
 
+          const onboardingCompleted = Boolean(
+            worker.onboarding_completed ||
+            moderationStatus === "PENDING" ||
+            moderationStatus === "APPROVED",
+          );
+
           return reply.status(200).send({
             currentStep,
             onboardingStep: currentStep,
+            onboardingCompleted,
             moderationStatus,
             rejectionReason: worker.rejection_reason ?? null,
           });
-        } catch (error: any) {
+        } catch (error: unknown) {
           req.log.error(error, "Get Onboarding Status Error");
           return reply.status(500).send({ error: "Ошибка получения статуса" });
         }
@@ -550,33 +660,28 @@ export default async function workerRoutes(fastify: FastifyInstance) {
     // --------------------------------------------------------
     // STEP 2: Legal Type, Professional Profile Info & Categories
     // --------------------------------------------------------
-    workerRoutes.post<{ Body: z.infer<typeof Step2ProfessionalSchema> }>(
+    workerOnlyRoutes.post<{ Body: z.infer<typeof Step2ProfessionalSchema> }>(
       "/onboarding/step-2",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
           const userId = String(req.userId);
           const data = Step2ProfessionalSchema.parse(req.body);
-
           const uniqueCategoryIds = Array.from(new Set(data.categoryIds));
 
           await db.transaction().execute(async (tx) => {
-            // 1. Check if worker record already exists
             const existingWorker = await tx
               .selectFrom("workers")
-              .select(["user_id", "moderation_status"])
+              .select(["user_id"])
               .where("user_id", "=", userId)
               .executeTakeFirst();
 
             const workerPayload = {
-              // New Legal Fields
               legal_type: data.legalType,
               inn: data.inn,
               company_name:
                 data.legalType !== "SELF_EMPLOYED"
                   ? (data.companyName ?? null)
                   : null,
-
-              // Existing Professional Fields
               city: data.city,
               address: data.address ?? null,
               has_vehicle: data.hasVehicle,
@@ -601,38 +706,37 @@ export default async function workerRoutes(fastify: FastifyInstance) {
                 .insertInto("workers")
                 .values({
                   user_id: userId,
+                  moderation_status: "INCOMPLETE",
+                  onboarding_completed: false,
                   ...workerPayload,
                 })
                 .execute();
             }
 
-            // 2. Link Categories securely
             await tx
               .deleteFrom("worker_categories")
               .where("worker_id", "=", userId)
               .execute();
 
             if (uniqueCategoryIds.length > 0) {
-              const categoryInserts = uniqueCategoryIds.map(
-                (categoryId: string) => ({
-                  worker_id: userId,
-                  category_id: categoryId,
-                }),
-              );
               await tx
                 .insertInto("worker_categories")
-                .values(categoryInserts)
+                .values(
+                  uniqueCategoryIds.map((categoryId) => ({
+                    worker_id: userId,
+                    category_id: categoryId,
+                  })),
+                )
                 .execute();
             }
           });
 
-          // Invalidate caching so Admin sees the updated categories/profile
           await invalidatePattern("workers:admin:*");
 
           return reply
             .status(200)
             .send({ message: "Шаг 2 успешно сохранен", nextStep: 3 });
-        } catch (error: any) {
+        } catch (error: unknown) {
           if (error instanceof z.ZodError) {
             req.log.warn(
               { issues: error.issues, body: req.body },
@@ -652,7 +756,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
     // --------------------------------------------------------
     // STEP 3: KYC / Identity Verification
     // --------------------------------------------------------
-    workerRoutes.post<{ Body: z.infer<typeof Step3IdentitySchema> }>(
+    workerOnlyRoutes.post<{ Body: z.infer<typeof Step3IdentitySchema> }>(
       "/onboarding/step-3",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
@@ -687,7 +791,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           return reply
             .status(200)
             .send({ message: "Шаг 3 успешно сохранен", nextStep: 4 });
-        } catch (error: any) {
+        } catch (error: unknown) {
           if (error instanceof z.ZodError) {
             req.log.warn(
               { issues: error.issues, body: req.body },
@@ -705,9 +809,9 @@ export default async function workerRoutes(fastify: FastifyInstance) {
     );
 
     // --------------------------------------------------------
-    // STEP 4: Financial Info & Final Submission (or Payout Update)
+    // STEP 4: Financial Info & Final Submission (Marks onboarding_completed = true)
     // --------------------------------------------------------
-    workerRoutes.post<{ Body: z.infer<typeof Step4FinancialSchema> }>(
+    workerOnlyRoutes.post<{ Body: z.infer<typeof Step4FinancialSchema> }>(
       "/onboarding/step-4",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
@@ -716,7 +820,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
 
           const existingWorker = await db
             .selectFrom("workers")
-            .select(["moderation_status"])
+            .select(["moderation_status", "onboarding_completed_at"])
             .where("user_id", "=", userId)
             .executeTakeFirst();
 
@@ -728,16 +832,23 @@ export default async function workerRoutes(fastify: FastifyInstance) {
 
           const isAlreadyApproved =
             existingWorker.moderation_status === "APPROVED";
+          const now = new Date();
 
           const updatePayload = {
+            ...(data.taxId !== undefined ? { tax_id: data.taxId } : {}),
+            ...(data.payoutDetails !== undefined
+              ? { payout_details: data.payoutDetails }
+              : {}),
             bank_name: data.bankName ?? null,
             bank_bik: data.bankBik ?? null,
             checking_account: data.checkingAccount ?? null,
             correspondent_account: data.correspondentAccount ?? null,
+            onboarding_completed: true,
+            onboarding_completed_at:
+              existingWorker.onboarding_completed_at ?? now,
           };
 
           if (isAlreadyApproved) {
-            // If already approved, just update the banking fields without changing status
             await db
               .updateTable("workers")
               .set(updatePayload)
@@ -747,28 +858,32 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             return reply.status(200).send({
               message: "Платежные реквизиты успешно обновлены",
               isApprovedUpdate: true,
+              onboardingCompleted: true,
               moderationStatus: "APPROVED",
             });
           }
 
-          // If it's the initial onboarding, update fields and change status to PENDING
           await db.transaction().execute(async (tx) => {
             await tx
               .updateTable("workers")
               .set({
                 ...updatePayload,
                 moderation_status: "PENDING",
-                rejection_reason: null, // Clear any previous rejection reasons
+                rejection_reason: null,
               })
               .where("user_id", "=", userId)
               .execute();
+
+            await tx
+              .insertInto("worker_wallets")
+              .values({ worker_id: userId })
+              .onConflict((oc) => oc.column("worker_id").doNothing())
+              .execute();
           });
 
-          // Invalidate caching so Admin sees the updated status
           await invalidatePattern("workers:admin:*");
 
           try {
-            // You can create a helper 'notifyAdmins' function if not already present
             await notifyAdmins({
               title: "Новый исполнитель ожидает проверки",
               body: "Завершена 4-этапная регистрация. Документы ожидают модерации.",
@@ -783,9 +898,10 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             message:
               "Регистрация завершена. Ваш профиль отправлен на проверку администратору.",
             isApprovedUpdate: false,
+            onboardingCompleted: true,
             moderationStatus: "PENDING",
           });
-        } catch (error: any) {
+        } catch (error: unknown) {
           if (error instanceof z.ZodError) {
             req.log.warn(
               { issues: error.issues, body: req.body },
@@ -805,7 +921,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
     // --------------------------------------------------------
     // POST /profile/verify-contact : Verify New Email or Mobile OTP
     // --------------------------------------------------------
-    workerRoutes.post<{ Body: z.infer<typeof VerifyProfileContactSchema> }>(
+    workerOnlyRoutes.post<{ Body: z.infer<typeof VerifyProfileContactSchema> }>(
       "/profile/verify-contact",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
@@ -813,55 +929,70 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           const { type, target, otp } = VerifyProfileContactSchema.parse(
             req.body,
           );
+          const normalizedTarget = normalizeContactTarget(type, target);
 
-          let normalizedTarget = target.trim();
-          if (type === "EMAIL") {
-            normalizedTarget = normalizedTarget.toLowerCase();
-          } else {
-            normalizedTarget = normalizedTarget.replace(/\D/g, "");
-            if (normalizedTarget.length === 10) {
-              normalizedTarget = "7" + normalizedTarget;
-            } else if (
-              normalizedTarget.length === 11 &&
-              normalizedTarget.startsWith("8")
-            ) {
-              normalizedTarget = "7" + normalizedTarget.slice(1);
-            }
-          }
-
-          // 1. Check Redis for `profile_otp:${normalizedTarget}`
-          const redisKey = `profile_otp:${normalizedTarget}`;
+          const redisKey = `profile_otp:${userId}:${normalizedTarget}`;
+          const attemptsKey = `otp_attempts:${redisKey}`;
           const cachedOtp = await redis.get(redisKey);
 
-          if (!cachedOtp || cachedOtp !== otp) {
+          if (!cachedOtp) {
             return reply
               .status(400)
               .send({ error: "Неверный или просроченный код подтверждения" });
           }
 
-          // 2. Update user record as verified
-          const nowIso = new Date().toISOString();
-          const updatePayload =
-            type === "EMAIL"
-              ? {
-                  email: normalizedTarget,
-                  email_verified: nowIso,
-                  updated_at: new Date(),
-                }
-              : {
-                  mobile: normalizedTarget,
-                  mobile_verified: nowIso,
-                  updated_at: new Date(),
-                };
+          if (!timingSafeOtpMatch(cachedOtp, otp)) {
+            const attempts = await redis.incr(attemptsKey);
+            if (attempts === 1) await redis.expire(attemptsKey, 300);
+            if (attempts >= MAX_OTP_ATTEMPTS) {
+              await redis.del(redisKey, attemptsKey);
+              return reply.status(429).send({
+                error: "Превышено число попыток. Запросите новый код.",
+              });
+            }
+            return reply
+              .status(400)
+              .send({ error: "Неверный или просроченный код подтверждения" });
+          }
 
+          // Reject if another active account owns this email/mobile
+          const existingOwner = await db
+            .selectFrom("users")
+            .select(["id"])
+            .where(type === "EMAIL" ? "email" : "mobile", "=", normalizedTarget)
+            .where("id", "!=", userId)
+            .where("deleted_at", "is", null)
+            .executeTakeFirst();
+
+          if (existingOwner) {
+            return reply.status(409).send({
+              error:
+                type === "EMAIL"
+                  ? "Этот Email уже привязан к другому аккаунту"
+                  : "Этот номер телефона уже привязан к другому аккаунту",
+            });
+          }
+
+          const nowIso = new Date().toISOString();
           await db
             .updateTable("users")
-            .set(updatePayload as any)
+            .set(
+              type === "EMAIL"
+                ? {
+                    email: normalizedTarget,
+                    email_verified: nowIso,
+                    updated_at: nowIso,
+                  }
+                : {
+                    mobile: normalizedTarget,
+                    mobile_verified: nowIso,
+                    updated_at: nowIso,
+                  },
+            )
             .where("id", "=", userId)
             .execute();
 
-          // 3. Delete used OTP key
-          await redis.del(redisKey);
+          await redis.del(redisKey, attemptsKey);
 
           return reply.status(200).send({
             message:
@@ -875,6 +1006,11 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           if (error instanceof z.ZodError) {
             return reply.status(400).send({ error: error.issues[0]?.message });
           }
+          if (error?.code === "23505") {
+            return reply.status(409).send({
+              error: "Эти данные уже привязаны к другому аккаунту",
+            });
+          }
           req.log.error(error, "Verify Profile Contact Error");
           return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
         }
@@ -884,41 +1020,50 @@ export default async function workerRoutes(fastify: FastifyInstance) {
     // --------------------------------------------------------
     // POST /profile/resend-contact-otp : Resend Contact OTP (50s cooldown)
     // --------------------------------------------------------
-    workerRoutes.post<{ Body: z.infer<typeof ResendProfileContactOtpSchema> }>(
+    workerOnlyRoutes.post<{
+      Body: z.infer<typeof ResendProfileContactOtpSchema>;
+    }>(
       "/profile/resend-contact-otp",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
+          const userId = String(req.userId);
           const { type, target } = ResendProfileContactOtpSchema.parse(
             req.body,
           );
+          const normalizedTarget = normalizeContactTarget(type, target);
 
-          let normalizedTarget = target.trim();
-          if (type === "EMAIL") {
-            normalizedTarget = normalizedTarget.toLowerCase();
-          } else {
-            normalizedTarget = normalizedTarget.replace(/\D/g, "");
-            if (normalizedTarget.length === 10) {
-              normalizedTarget = "7" + normalizedTarget;
-            } else if (
-              normalizedTarget.length === 11 &&
-              normalizedTarget.startsWith("8")
-            ) {
-              normalizedTarget = "7" + normalizedTarget.slice(1);
-            }
+          const existingOwner = await db
+            .selectFrom("users")
+            .select(["id"])
+            .where(type === "EMAIL" ? "email" : "mobile", "=", normalizedTarget)
+            .where("id", "!=", userId)
+            .where("deleted_at", "is", null)
+            .executeTakeFirst();
+
+          if (existingOwner) {
+            return reply.status(409).send({
+              error:
+                type === "EMAIL"
+                  ? "Этот Email уже привязан к другому аккаунту"
+                  : "Этот номер телефона уже привязан к другому аккаунту",
+            });
           }
 
-          const cooldownKey = `profile_otp_cooldown:${normalizedTarget}`;
+          const cooldownKey = `profile_otp_cooldown:${userId}:${normalizedTarget}`;
           const remainingTtl = await redis.ttl(cooldownKey);
           if (remainingTtl > 0) {
             return reply.status(429).send({
               error: `Повторная отправка возможна через ${remainingTtl} сек.`,
+              retryAfter: remainingTtl,
             });
           }
 
           const otp = generateOTP();
+          const otpKey = `profile_otp:${userId}:${normalizedTarget}`;
           await Promise.all([
-            redis.set(`profile_otp:${normalizedTarget}`, otp, "EX", 300),
+            redis.set(otpKey, otp, "EX", 300),
             redis.set(cooldownKey, "1", "EX", 50),
+            redis.del(`otp_attempts:${otpKey}`),
           ]);
 
           await dispatchOTP(type === "EMAIL", normalizedTarget, otp);
@@ -927,7 +1072,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             message: "Новый код подтверждения отправлен",
             cooldownSeconds: 50,
           });
-        } catch (error: any) {
+        } catch (error: unknown) {
           if (error instanceof z.ZodError) {
             return reply.status(400).send({ error: error.issues[0]?.message });
           }
@@ -942,7 +1087,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
     // --------------------------------------------------------
     // POST /profile/upload-url : Generate MinIO Presigned URL
     // --------------------------------------------------------
-    workerRoutes.post<{ Body: z.infer<typeof WorkerUploadUrlSchema> }>(
+    workerOnlyRoutes.post<{ Body: z.infer<typeof WorkerUploadUrlSchema> }>(
       "/profile/upload-url",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
@@ -960,16 +1105,16 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           );
 
           return reply.status(200).send(result);
-        } catch (error: any) {
+        } catch (error: unknown) {
           req.log.error(error, "Generate Upload URL Error");
           if (error instanceof z.ZodError) {
             return reply.status(400).send({
               error: error.issues[0]?.message || "Неверные параметры загрузки",
             });
           }
+          const msg = error instanceof Error ? error.message : null;
           return reply.status(400).send({
-            error:
-              error.message || "Не удалось сгенерировать ссылку для загрузки",
+            error: msg || "Не удалось сгенерировать ссылку для загрузки",
           });
         }
       },
@@ -978,13 +1123,12 @@ export default async function workerRoutes(fastify: FastifyInstance) {
     // --------------------------------------------------------
     // WORKER: GET MY JOBS (CACHED)
     // --------------------------------------------------------
-    workerRoutes.get<{ Querystring: z.infer<typeof JobFilterSchema> }>(
+    workerOnlyRoutes.get<{ Querystring: z.infer<typeof JobFilterSchema> }>(
       "/jobs",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
           const workerId = String(req.userId);
           const { status } = JobFilterSchema.parse(req.query);
-
           const cacheKey = status ? `status:${status}` : "all";
 
           const jobs = await fetchCached(
@@ -997,7 +1141,6 @@ export default async function workerRoutes(fastify: FastifyInstance) {
                 .select([
                   "jobs.id",
                   "jobs.description",
-                  // "jobs.waste_type", // Assuming this was removed
                   "jobs.budget",
                   "jobs.city",
                   "jobs.pickup_address",
@@ -1011,7 +1154,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
                 .orderBy("jobs.created_at", "desc");
 
               if (status) {
-                query = query.where("jobs.status", "=", status as any);
+                query = query.where("jobs.status", "=", status);
               }
 
               return await query.execute();
@@ -1019,7 +1162,10 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           );
 
           return reply.status(200).send(jobs);
-        } catch (error: any) {
+        } catch (error: unknown) {
+          if (error instanceof z.ZodError) {
+            return reply.status(400).send({ error: error.issues[0]?.message });
+          }
           req.log.error(error, "Worker Get Jobs Error");
           return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
         }
@@ -1027,26 +1173,25 @@ export default async function workerRoutes(fastify: FastifyInstance) {
     );
 
     // --------------------------------------------------------
-    // WORKER: GET FINANCE / EARNINGS & PAYMENTS
+    // WORKER: GET FINANCE / EARNINGS & PAYMENTS (Authenticated!)
     // --------------------------------------------------------
-    fastify.get(
+    workerOnlyRoutes.get(
       "/finance",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
           const workerId = String(req.userId);
 
-          // Fetch Total Earned and Total Paid Out
-          const [earningsData, payoutsData] = await Promise.all([
+          const [earningsData, payoutsData, history] = await Promise.all([
             db
               .selectFrom("payments")
               .select((eb) => [eb.fn.sum("net_amount").as("total_earned")])
               .where("worker_id", "=", workerId)
-              .where("status", "=", "CAPTURED") // Changed PAId to CAPTURED based on types
+              .where("status", "in", ["PAID", "CAPTURED"])
               .executeTakeFirst(),
 
             db
               .selectFrom("payment_transactions")
-              .leftJoin(
+              .innerJoin(
                 "payments",
                 "payment_transactions.payment_id",
                 "payments.id",
@@ -1056,34 +1201,40 @@ export default async function workerRoutes(fastify: FastifyInstance) {
               ])
               .where("payments.worker_id", "=", workerId)
               .where("payment_transactions.type", "=", "PAYOUT")
-              .where("payment_transactions.status", "=", "SUCCESS")
+              .where("payment_transactions.status", "in", [
+                "SUCCESS",
+                "COMPLETED",
+              ])
               .executeTakeFirst(),
+
+            db
+              .selectFrom("payments")
+              .innerJoin(
+                "payment_transactions",
+                "payments.id",
+                "payment_transactions.payment_id",
+              )
+              .select([
+                "payment_transactions.id",
+                "payment_transactions.type",
+                "payment_transactions.amount",
+                "payment_transactions.created_at",
+                "payments.job_id",
+              ])
+              .where("payments.worker_id", "=", workerId)
+              .where("payment_transactions.status", "in", [
+                "SUCCESS",
+                "COMPLETED",
+                "CONFIRMED",
+              ])
+              .orderBy("payment_transactions.created_at", "desc")
+              .limit(50)
+              .execute(),
           ]);
 
           const totalEarned = Number(earningsData?.total_earned || 0);
           const totalPaidOut = Number(payoutsData?.total_paid || 0);
-          const availableBalance = totalEarned - totalPaidOut; // FIX: Corrected subtraction syntax
-
-          // Fetch Payment History (List of completed jobs paid by customers + payouts from admin)
-          const history = await db
-            .selectFrom("payments")
-            .leftJoin(
-              "payment_transactions",
-              "payments.id",
-              "payment_transactions.payment_id",
-            )
-            .select([
-              "payment_transactions.id",
-              "payment_transactions.type", // CHARGE (from customer) or PAYOUT (from admin)
-              "payment_transactions.amount",
-              "payment_transactions.created_at",
-              "payments.job_id",
-            ])
-            .where("payments.worker_id", "=", workerId)
-            .where("payment_transactions.status", "=", "SUCCESS")
-            .orderBy("payment_transactions.created_at", "desc")
-            .limit(50) // Return last 50 transactions
-            .execute();
+          const availableBalance = totalEarned - totalPaidOut;
 
           return reply.status(200).send({
             balance: {
@@ -1093,63 +1244,8 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             },
             history,
           });
-        } catch (error: any) {
-          req.log.error(error, "Worker Finance Error");
-          return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
-        }
-      },
-    );
-    // --------------------------------------------------------------------------
-    //   WORKER / ADMIN : Immutable Ledger History
-    // --------------------------------------------------------------------------
-    fastify.get(
-      "/:workerId/ledger",
-      { preHandler: [verifyAuth] },
-      async (req: FastifyRequest, reply: FastifyReply) => {
-        try {
-          const requesterId = String(req.userId);
-          const { workerId } = WorkerIdParamSchema.parse(req.params);
-          const isAdmin =
-            req.userRole === "ADMINISTRATOR" || req.userRole === "SUPPORT";
-
-          if (!isAdmin && requesterId !== workerId) {
-            throw new HttpError(403, "Forbidden");
-          }
-
-          const [wallet, entries] = await Promise.all([
-            db
-              .selectFrom("worker_wallets")
-              .selectAll()
-              .where("worker_id", "=", workerId)
-              .executeTakeFirst(),
-            db
-              .selectFrom("worker_wallet_ledger")
-              .selectAll()
-              .where("worker_id", "=", workerId)
-              .orderBy("created_at", "desc")
-              .limit(100)
-              .execute(),
-          ]);
-
-          return reply.status(200).send({
-            wallet: wallet ?? {
-              worker_id: workerId,
-              balance_kopeks: "0",
-              debt_limit_kopeks: "-300000",
-              can_accept_cash: true,
-              manual_cash_ban: false,
-              debt_blocked_at: null,
-            },
-            entries,
-          });
         } catch (error: unknown) {
-          if (error instanceof z.ZodError) {
-            return reply.status(400).send({
-              error: "Некорректный ID заказа",
-              details: error.issues[0]?.message,
-            });
-          }
-          req.log.error(error, "Worker Ledger Error");
+          req.log.error(error, "Worker Finance Error");
           return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
         }
       },
@@ -1175,6 +1271,8 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           const rawStats = await db
             .selectFrom("workers")
             .innerJoin("users", "workers.user_id", "users.id")
+            .where("users.deleted_at", "is", null)
+            .where(sql<boolean>`'WORKER' = ANY(users.roles)`)
             .select((eb) => [
               eb.fn
                 .sum(
@@ -1208,14 +1306,14 @@ export default async function workerRoutes(fastify: FastifyInstance) {
         });
 
         return reply.send({ data: stats });
-      } catch (error) {
+      } catch (error: unknown) {
         req.log.error(error, "Admin Worker Stats Error");
         return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
       }
     });
 
     // --------------------------------------------------------
-    // ADMIN: PAGINATED CACHED WORKERS LIST (WITH FILTERS)
+    // ADMIN: PAGINATED CACHED WORKERS LIST (INCLUDES DUAL-ROLE WORKERS)
     // --------------------------------------------------------
     adminRoutes.get<{
       Querystring: z.infer<typeof AdminWorkerListQuerySchema>;
@@ -1224,11 +1322,8 @@ export default async function workerRoutes(fastify: FastifyInstance) {
         const { page, limit, authStatus, moderationStatus } =
           AdminWorkerListQuerySchema.parse(req.query);
 
-        const pageNum = parseInt(page, 10);
-        const limitNum = parseInt(limit, 10);
-        const offset = (pageNum - 1) * limitNum;
-
-        const cacheId = `list:page:${pageNum}:limit:${limitNum}:auth:${authStatus || "all"}:mod:${moderationStatus || "all"}`;
+        const offset = (page - 1) * limit;
+        const cacheId = `list:page:${page}:limit:${limit}:auth:${authStatus || "all"}:mod:${moderationStatus || "all"}`;
 
         let query = db
           .selectFrom("users as u")
@@ -1239,37 +1334,33 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             "u.mobile",
             "u.auth_status",
             "u.image",
+            "u.roles",
             "w.moderation_status",
+            "w.onboarding_completed",
             "w.has_vehicle",
             "w.vehicle_model",
             "w.vehicle_number",
           ])
-          .where("u.role", "=", "WORKER");
+          .where("u.deleted_at", "is", null)
+          .where(sql<boolean>`'WORKER' = ANY(u.roles)`);
 
         let countQuery = db
           .selectFrom("users as u")
           .innerJoin("workers as w", "u.id", "w.user_id")
           .select((eb) => eb.fn.count("u.id").as("count"))
-          .where("u.role", "=", "WORKER");
+          .where("u.deleted_at", "is", null)
+          .where(sql<boolean>`'WORKER' = ANY(u.roles)`);
 
         if (authStatus) {
-          query = query.where("u.auth_status", "=", authStatus as any);
-          countQuery = countQuery.where(
-            "u.auth_status",
-            "=",
-            authStatus as any,
-          );
+          query = query.where("u.auth_status", "=", authStatus);
+          countQuery = countQuery.where("u.auth_status", "=", authStatus);
         }
         if (moderationStatus) {
-          query = query.where(
-            "w.moderation_status",
-            "=",
-            moderationStatus as any,
-          );
+          query = query.where("w.moderation_status", "=", moderationStatus);
           countQuery = countQuery.where(
             "w.moderation_status",
             "=",
-            moderationStatus as any,
+            moderationStatus,
           );
         }
 
@@ -1277,7 +1368,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           const [workers, countResult] = await Promise.all([
             query
               .orderBy("u.created_at", "desc")
-              .limit(limitNum)
+              .limit(limit)
               .offset(offset)
               .execute(),
             countQuery.executeTakeFirst(),
@@ -1287,14 +1378,14 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             data: workers,
             meta: {
               total: Number(countResult?.count || 0),
-              page: pageNum,
-              limit: limitNum,
+              page,
+              limit,
             },
           };
         });
 
         return reply.send(result);
-      } catch (error: any) {
+      } catch (error: unknown) {
         if (error instanceof z.ZodError) {
           return reply.status(400).send({
             error: "Неверные параметры запроса",
@@ -1310,8 +1401,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
 
     // --------------------------------------------------------
     // ADMIN: GET ACTIVE & APPROVED WORKERS (For Assignment Modal)
-    // Supports optional `?jobId=...` or `?categoryIds=id1,id2`
-    // to strictly filter workers registered under ALL job categories & subcategories
+    // Includes dual-role workers & excludes job.customer_id to prevent self-assignment
     // --------------------------------------------------------
     adminRoutes.get<{
       Querystring: {
@@ -1335,8 +1425,8 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           async () => {
             const requiredCategoryIdsSet = new Set<string>();
             const requiredCategoryNamesSet = new Set<string>();
+            let jobCustomerId: string | null = null;
 
-            // 1. If explicit categoryIds were passed in query (?categoryIds=id1,id2)
             if (rawCategoryIds) {
               for (const part of rawCategoryIds.split(",")) {
                 const clean = part.trim();
@@ -1344,7 +1434,6 @@ export default async function workerRoutes(fastify: FastifyInstance) {
               }
             }
 
-            // 2. If jobId was passed, inspect the job's category and subcategories
             if (rawJobId) {
               const job = await db
                 .selectFrom("jobs")
@@ -1353,58 +1442,23 @@ export default async function workerRoutes(fastify: FastifyInstance) {
                 .executeTakeFirst();
 
               if (job) {
-                const rawJob = job as Record<string, any>;
+                jobCustomerId = String(job.customer_id);
+                const rawJob = job as Record<string, unknown>;
 
                 if (rawJob.category_id) {
                   requiredCategoryIdsSet.add(String(rawJob.category_id));
-                }
-                if (rawJob.subcategory_id) {
-                  requiredCategoryIdsSet.add(String(rawJob.subcategory_id));
                 }
                 if (Array.isArray(rawJob.subcategory_ids)) {
                   for (const subId of rawJob.subcategory_ids) {
                     if (subId) requiredCategoryIdsSet.add(String(subId));
                   }
                 }
-
-                // Also check if the job stores category/subcategory names directly
-                if (rawJob.category_name) {
-                  requiredCategoryNamesSet.add(
-                    String(rawJob.category_name).trim().toLowerCase(),
-                  );
-                }
-                if (rawJob.subcategory_name) {
-                  for (const part of String(rawJob.subcategory_name).split(
-                    ",",
-                  )) {
-                    const clean = part.trim().toLowerCase();
-                    if (clean) requiredCategoryNamesSet.add(clean);
-                  }
-                }
-
-                // Optional: Check join table `job_subcategories` if present in schema
-                try {
-                  const jobSubRows = await (db as any)
-                    .selectFrom("job_subcategories")
-                    .select("category_id")
-                    .where("job_id", "=", rawJobId)
-                    .execute();
-                  for (const row of jobSubRows) {
-                    if (row.category_id) {
-                      requiredCategoryIdsSet.add(String(row.category_id));
-                    }
-                  }
-                } catch (_) {
-                  // Ignore if job_subcategories table does not exist
-                }
               }
             }
 
             const requiredCategoryIds = Array.from(requiredCategoryIdsSet);
 
-            // 3. Relational Division: Find worker_ids that registered for ALL required category IDs
             let eligibleWorkerIds: string[] | null = null;
-
             if (requiredCategoryIds.length > 0) {
               const matchedWorkers = await db
                 .selectFrom("worker_categories")
@@ -1421,13 +1475,9 @@ export default async function workerRoutes(fastify: FastifyInstance) {
               eligibleWorkerIds = matchedWorkers.map((r) =>
                 String(r.worker_id),
               );
-
-              if (eligibleWorkerIds.length === 0) {
-                return [];
-              }
+              if (eligibleWorkerIds.length === 0) return [];
             }
 
-            // 4. Query active & approved workers
             let workerQuery = db
               .selectFrom("users as u")
               .innerJoin("workers as w", "u.id", "w.user_id")
@@ -1444,9 +1494,14 @@ export default async function workerRoutes(fastify: FastifyInstance) {
                 "w.has_vehicle",
                 "w.rating",
               ])
-              .where("u.role", "=", "WORKER")
+              .where("u.deleted_at", "is", null)
+              .where(sql<boolean>`'WORKER' = ANY(u.roles)`)
               .where("u.auth_status", "=", "ACTIVE")
               .where("w.moderation_status", "=", "APPROVED");
+
+            if (jobCustomerId) {
+              workerQuery = workerQuery.where("u.id", "!=", jobCustomerId);
+            }
 
             if (eligibleWorkerIds !== null) {
               workerQuery = workerQuery.where("u.id", "in", eligibleWorkerIds);
@@ -1457,11 +1512,8 @@ export default async function workerRoutes(fastify: FastifyInstance) {
               .orderBy("u.name", "asc")
               .execute();
 
-            if (activeWorkers.length === 0) {
-              return [];
-            }
+            if (activeWorkers.length === 0) return [];
 
-            // 5. Fetch each worker's registered categories & subcategories
             const workerIds = activeWorkers.map((w) => String(w.id));
             const workerCategoryRows = await db
               .selectFrom("worker_categories as wc")
@@ -1490,8 +1542,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
                 .names.push(String(row.category_name));
             }
 
-            // 6. Map workers and apply fallback name-matching if job only stored category names
-            const enrichedWorkers = activeWorkers
+            return activeWorkers
               .map((w) => {
                 const wId = String(w.id);
                 const catInfo = categoriesByWorker.get(wId) ?? {
@@ -1523,14 +1574,12 @@ export default async function workerRoutes(fastify: FastifyInstance) {
                 };
               })
               .filter((w) => {
-                // If we already filtered by IDs, keep all matched rows
                 if (
                   requiredCategoryIds.length > 0 ||
                   requiredCategoryNamesSet.size === 0
                 ) {
                   return true;
                 }
-                // Fallback: if job only had category/subcategory names, verify worker has all of them
                 const workerLowerNames = new Set(
                   w.categoryNames.map((n) => n.trim().toLowerCase()),
                 );
@@ -1539,19 +1588,18 @@ export default async function workerRoutes(fastify: FastifyInstance) {
                 }
                 return true;
               });
-
-            return enrichedWorkers;
           },
         );
 
         return reply.send(workers);
-      } catch (error) {
+      } catch (error: unknown) {
         req.log.error(error, "Admin Get Active Workers Error");
         return reply
           .status(500)
-          .send({ message: "Ошибка получения списка мастеров" });
+          .send({ error: "Ошибка получения списка мастеров" });
       }
     });
+
     // --------------------------------------------------------
     // ADMIN: GET SINGLE WORKER DETAIL & STATS
     // --------------------------------------------------------
@@ -1564,13 +1612,14 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           const [worker, categories, stats] = await Promise.all([
             db
               .selectFrom("users as u")
-              .leftJoin("workers as w", "u.id", "w.user_id")
+              .innerJoin("workers as w", "u.id", "w.user_id")
               .select([
                 "u.id",
                 "u.name",
                 "u.email",
                 "u.mobile",
                 "u.image",
+                "u.roles",
                 "u.auth_status",
                 "u.created_at",
                 "w.first_name",
@@ -1591,29 +1640,25 @@ export default async function workerRoutes(fastify: FastifyInstance) {
                 "w.date_of_birth",
                 "w.gender",
                 "w.moderation_status",
+                "w.onboarding_completed",
+                "w.onboarding_completed_at",
                 "w.rejection_reason",
                 "w.rating",
-
-                // 🆕 Legacy financial fields
                 "w.tax_id",
                 "w.payout_details",
-
-                // 🆕 New Legal Fields (Step 2)
                 "w.legal_type",
                 "w.inn",
                 "w.company_name",
-
-                // 🆕 New Banking Fields (Step 4)
                 "w.bank_name",
                 "w.bank_bik",
                 "w.checking_account",
                 "w.correspondent_account",
               ])
               .where("u.id", "=", workerId)
-              .where("u.role", "=", "WORKER")
+              .where("u.deleted_at", "is", null)
+              .where(sql<boolean>`'WORKER' = ANY(u.roles)`)
               .executeTakeFirst(),
 
-            // 2. Worker Categories
             db
               .selectFrom("worker_categories")
               .innerJoin(
@@ -1632,7 +1677,6 @@ export default async function workerRoutes(fastify: FastifyInstance) {
               .where("worker_categories.worker_id", "=", workerId)
               .execute(),
 
-            // 3. Aggregated Stats (Total Completed Jobs & Earnings)
             db
               .selectFrom("jobs")
               .select((eb) => [
@@ -1658,7 +1702,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
               totalIncome: Number(stats?.total_income || 0),
             },
           });
-        } catch (error: any) {
+        } catch (error: unknown) {
           if (error instanceof z.ZodError) {
             return reply.status(400).send({
               error: error.issues[0]?.message || "Неверный формат ID мастера",
@@ -1687,12 +1731,14 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           .updateTable("users")
           .set({ auth_status: authStatus, updated_at: new Date() })
           .where("id", "=", workerId)
-          .where("role", "=", "WORKER")
+          .where("deleted_at", "is", null)
+          .where(sql<boolean>`'WORKER' = ANY(roles)`)
           .returning(["id"])
           .executeTakeFirst();
 
-        if (!updated)
+        if (!updated) {
           return reply.status(404).send({ error: "Мастер не найден" });
+        }
 
         await Promise.all([
           invalidateKeys(`user:${workerId}`),
@@ -1703,11 +1749,12 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           message: "Статус авторизации обновлен",
           authStatus,
         });
-      } catch (error: any) {
-        if (error instanceof z.ZodError)
-          return reply.status(400).send({ error: error.issues[0].message });
-        req.log.error(error);
-        return reply.status(500).send({ message: "Ошибка сервера" });
+      } catch (error: unknown) {
+        if (error instanceof z.ZodError) {
+          return reply.status(400).send({ error: error.issues[0]?.message });
+        }
+        req.log.error(error, "Admin Update Worker Auth Status Error");
+        return reply.status(500).send({ error: "Ошибка сервера" });
       }
     });
 
@@ -1727,7 +1774,8 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           .selectFrom("users")
           .select("id")
           .where("id", "=", workerId)
-          .where("role", "=", "WORKER")
+          .where("deleted_at", "is", null)
+          .where(sql<boolean>`'WORKER' = ANY(roles)`)
           .executeTakeFirst();
 
         if (!userCheck) {
@@ -1745,7 +1793,10 @@ export default async function workerRoutes(fastify: FastifyInstance) {
         const updated = await db
           .updateTable("workers")
           .set({
-            moderation_status: moderationStatus as any,
+            moderation_status: moderationStatus,
+            ...(moderationStatus === "APPROVED"
+              ? { onboarding_completed: true }
+              : {}),
             rejection_reason:
               moderationStatus === "REJECTED" ? rejectionReason : null,
           })
@@ -1765,6 +1816,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
         if (["APPROVED", "REJECTED"].includes(moderationStatus)) {
           await notifyUser({
             userId: workerId,
+            appContext: "WORKER",
             title: "Модерация профиля",
             body:
               moderationStatus === "APPROVED"
@@ -1779,12 +1831,12 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           message: "Статус модерации обновлен",
           moderationStatus,
         });
-      } catch (error: any) {
+      } catch (error: unknown) {
         if (error instanceof z.ZodError) {
-          return reply.status(400).send({ error: error.issues[0].message });
+          return reply.status(400).send({ error: error.issues[0]?.message });
         }
         req.log.error(error, "Admin Worker Moderation Update Error");
-        return reply.status(500).send({ message: "Ошибка сервера" });
+        return reply.status(500).send({ error: "Ошибка сервера" });
       }
     });
   });

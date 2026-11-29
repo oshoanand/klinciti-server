@@ -4,6 +4,7 @@ import jwt from "jsonwebtoken";
 import { sql } from "kysely";
 import { Server, Socket } from "socket.io";
 import { db } from "../db/index.js";
+import type { AppContext } from "../db/types.js";
 import { pubsub, redis, subscriber } from "./redis.js";
 
 // ==========================================
@@ -27,14 +28,26 @@ interface JwtPayloadShape {
   id?: string;
   sub?: string;
   role?: string;
+  activeRole?: string;
 }
 
 interface AuthenticatedSocket extends Socket {
   userId?: string;
   role?: string;
+  appContext?: AppContext;
 }
 
 let io: Server | undefined;
+
+function getJwtSecret(): string {
+  const secret = process.env.JWT_SECRET;
+  if (!secret && process.env.NODE_ENV === "production") {
+    throw new Error(
+      "JWT_SECRET environment variable is required for Socket.io in production",
+    );
+  }
+  return secret || "supersecretjwtkey";
+}
 
 function parseSocketPayload<T extends object>(data: unknown): T {
   if (typeof data === "string") {
@@ -57,17 +70,25 @@ function isStaffRole(role: string | undefined): boolean {
   return upper === "ADMINISTRATOR" || upper === "SUPPORT";
 }
 
+function normalizeAppContext(raw: unknown): AppContext | null {
+  if (typeof raw !== "string") return null;
+  const upper = raw.trim().toUpperCase();
+  if (upper === "WORKER") return "WORKER";
+  if (upper === "CUSTOMER") return "CUSTOMER";
+  if (upper === "ADMINISTRATOR" || upper === "SUPPORT") return "ADMINISTRATOR";
+  return null;
+}
+
+export function getUserAppRoom(userId: string, appContext: AppContext): string {
+  return `user_${userId}_${appContext}`;
+}
+
 export const initializeSocket = (fastify: FastifyInstance): Server => {
   const allowedOrigins = process.env.CORS_ORIGINS
     ? process.env.CORS_ORIGINS.split(",").map((o) => o.trim())
     : "*";
 
-  const jwtSecret = process.env.JWT_SECRET;
-  if (!jwtSecret) {
-    throw new Error(
-      "JWT_SECRET environment variable is required for Socket.io",
-    );
-  }
+  const jwtSecret = getJwtSecret();
 
   io = new Server(fastify.server, {
     path: "/socket.io",
@@ -85,7 +106,7 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
   fastify.decorate("io", io);
 
   // ==========================================
-  // MIDDLEWARE: VERIFIED JWT AUTHENTICATION
+  // MIDDLEWARE: VERIFIED JWT + APP-CONTEXT CHECK
   // ==========================================
   io.use((socket: AuthenticatedSocket, next) => {
     const rawToken =
@@ -98,17 +119,38 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
     }
 
     try {
-      const decoded = jwt.verify(rawToken, jwtSecret) as JwtPayloadShape;
-      const userId = decoded.userId ?? decoded.id ?? decoded.sub;
+      const decoded = jwt.verify(rawToken, jwtSecret, {
+        algorithms: ["HS256"],
+      }) as JwtPayloadShape;
 
+      const userId = decoded.userId ?? decoded.id ?? decoded.sub;
       if (!userId) {
         return next(new Error("401 Unauthorized: Invalid token payload"));
       }
 
+      const tokenRole = (decoded.activeRole ?? decoded.role ?? "CUSTOMER")
+        .toString()
+        .trim()
+        .toUpperCase();
+      const tokenAppContext = normalizeAppContext(tokenRole) ?? "CUSTOMER";
+
+      const rawHandshakeContext =
+        socket.handshake.auth?.appContext ??
+        socket.handshake.headers?.["x-app-context"] ??
+        socket.handshake.query?.appContext;
+      const requestedContext = normalizeAppContext(rawHandshakeContext);
+
+      if (requestedContext && requestedContext !== tokenAppContext) {
+        return next(
+          new Error(
+            "403 Forbidden: Token activeRole does not match appContext",
+          ),
+        );
+      }
+
       socket.userId = String(userId);
-      socket.role = decoded.role
-        ? String(decoded.role).toUpperCase()
-        : "CUSTOMER";
+      socket.role = tokenRole;
+      socket.appContext = tokenAppContext;
       return next();
     } catch {
       return next(new Error("401 Unauthorized: Invalid or expired JWT token"));
@@ -121,10 +163,14 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
   io.on("connection", async (socket: AuthenticatedSocket) => {
     const activeIo = io;
     const userId = socket.userId;
+    const appContext = socket.appContext ?? "CUSTOMER";
     if (!activeIo || !userId) return;
 
     const personalRoom = `user_${userId}`;
-    await socket.join(personalRoom);
+    const appScopedRoom = getUserAppRoom(userId, appContext);
+
+    // Join both global personal room (chat/presence) and app-scoped room (notifications)
+    await socket.join([personalRoom, appScopedRoom]);
 
     if (isStaffRole(socket.role)) {
       await socket.join("admin_room");
@@ -162,10 +208,11 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
         let targetUserId = requestedUserId;
 
         if (requestedUserId === "admin") {
+          const staffRoles = ["ADMINISTRATOR", "SUPPORT"];
           const adminUser = await db
             .selectFrom("users")
             .select("id")
-            .where("role", "in", ["ADMINISTRATOR", "SUPPORT"])
+            .where(sql<boolean>`users.roles && ${staffRoles}::text[]`)
             .where("auth_status", "=", "ACTIVE")
             .where("deleted_at", "is", null)
             .executeTakeFirst();
@@ -209,7 +256,6 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
           return;
         }
 
-        // Verify caller actually belongs to this chat session
         const session = await db
           .selectFrom("chat_sessions")
           .select(["id", "user1_id", "user2_id"])
@@ -249,7 +295,6 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
             readAt: nowIso,
           });
 
-          // Sync across ALL of the reader's active devices
           activeIo.to(personalRoom).emit("read_status_synced", {
             chatSessionId,
             partnerId,
@@ -294,7 +339,7 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
       }
     });
 
-    // --- PRESENCE: OFFLINE (MULTI-DEVICE SAFE) ---
+    // --- PRESENCE: OFFLINE (MULTI-DEVICE & DUAL-APP SAFE) ---
     socket.on("disconnect", async () => {
       try {
         const remainingSockets = await activeIo.in(personalRoom).fetchSockets();
@@ -323,12 +368,18 @@ export const getIO = (): Server => {
   return io;
 };
 
+/**
+ * Emits a real-time notification.
+ * When `appContext` is specified, delivers strictly to that app's socket room
+ * so dual-role users never see Worker alerts inside the Customer app.
+ */
 export const sendSystemNotification = (
   ioInstance: Server | undefined,
   userId: string,
   type: string,
   message: string,
   data: Record<string, unknown> = {},
+  appContext?: AppContext | null,
 ): void => {
   const activeIo = ioInstance ?? io;
 
@@ -347,10 +398,14 @@ export const sendSystemNotification = (
         : undefined;
 
   const title = typeof data.title === "string" ? data.title : undefined;
+  const targetRoom = appContext
+    ? getUserAppRoom(userId, appContext)
+    : `user_${userId}`;
 
-  activeIo.to(`user_${userId}`).emit("notification", {
+  activeIo.to(targetRoom).emit("notification", {
     ...(notificationId ? { id: notificationId, notificationId } : {}),
     ...(title ? { title } : {}),
+    ...(appContext ? { appContext } : {}),
     type,
     message,
     body: message,

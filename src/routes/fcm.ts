@@ -1,6 +1,7 @@
 import { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { db } from "../db/index.js";
+import type { AppContext, DevicePlatform } from "../db/types.js";
 import { verifyAuth } from "../middlewares/auth.js";
 import { redis } from "../libs/redis.js";
 
@@ -14,11 +15,23 @@ const FcmTokenField = z
   .min(10, "Некорректный FCM токен")
   .max(512, "Слишком длинный FCM токен");
 
+const NormalizedDeviceTypeSchema = z.preprocess(
+  (raw) => {
+    if (typeof raw !== "string") return undefined;
+    const upper = raw.trim().toUpperCase();
+    if (upper === "ANDROID" || upper === "IOS" || upper === "WEB") return upper;
+    return raw;
+  },
+  z.enum(["ANDROID", "IOS", "WEB"]).optional(),
+);
+
 const SaveFcmSchema = z
   .object({
     token: FcmTokenField.optional(),
     fcmToken: FcmTokenField.optional(),
-    deviceType: z.enum(["ANDROID", "IOS", "WEB"]).optional().default("WEB"),
+    deviceType: NormalizedDeviceTypeSchema,
+    platform: NormalizedDeviceTypeSchema,
+    deviceId: z.string().trim().min(1).max(255).optional(),
   })
   .superRefine((val, ctx) => {
     if (!val.token && !val.fcmToken) {
@@ -29,10 +42,16 @@ const SaveFcmSchema = z
       });
     }
   })
-  .transform((val) => ({
-    token: (val.token ?? val.fcmToken) as string,
-    deviceType: val.deviceType,
-  }));
+  .transform((val) => {
+    const deviceType = val.deviceType ?? val.platform ?? "WEB";
+    const platform = deviceType.toLowerCase() as DevicePlatform;
+    return {
+      token: (val.token ?? val.fcmToken) as string,
+      deviceType,
+      platform,
+      deviceId: val.deviceId ?? null,
+    };
+  });
 
 const RemoveFcmSchema = z.preprocess(
   (val) => (val == null ? {} : val),
@@ -50,9 +69,11 @@ const RemoveFcmSchema = z.preprocess(
         .min(1, "Токен не может быть пустым")
         .max(512)
         .optional(),
+      deviceId: z.string().trim().min(1).max(255).optional(),
     })
     .transform((val) => ({
       token: val.token ?? val.fcmToken ?? null,
+      deviceId: val.deviceId ?? null,
     })),
 );
 
@@ -70,6 +91,23 @@ const getSafeUserId = (req: FastifyRequest): string => {
   return String(req.userId);
 };
 
+/**
+ * Resolves the trusted app scope strictly from the verified JWT session
+ * (`req.activeRole` set by `verifyAuth`), never from unverified body fields.
+ */
+const resolveAppContext = (req: FastifyRequest): AppContext => {
+  const active = (req.activeRole ?? req.userRole ?? "CUSTOMER")
+    .toString()
+    .trim()
+    .toUpperCase();
+
+  if (active === "WORKER") return "WORKER";
+  if (active === "ADMINISTRATOR" || active === "SUPPORT") {
+    return "ADMINISTRATOR";
+  }
+  return "CUSTOMER";
+};
+
 const handleRouteError = (
   error: unknown,
   req: FastifyRequest,
@@ -77,16 +115,17 @@ const handleRouteError = (
   logContext: string,
 ) => {
   if (error instanceof Error && error.message === "UNAUTHORIZED") {
-    return reply.status(401).send({ error: "Unauthorized" });
+    return reply.status(401).send({ error: "Требуется авторизация" });
   }
   if (error instanceof z.ZodError) {
+    const firstMessage = error.issues[0]?.message ?? "Ошибка валидации";
     return reply.status(400).send({
-      error: "Validation Error",
+      error: firstMessage,
       details: error.issues.map((i) => i.message).join(", "),
     });
   }
   req.log.error(error, logContext);
-  return reply.status(500).send({ error: "Internal server error" });
+  return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
 };
 
 const publishStreamEvent = async (
@@ -119,88 +158,187 @@ export default async function fcmRoutes(
   fastify: FastifyInstance,
 ): Promise<void> {
   // --------------------------------------------------------------------------
-  // 1. POST /fcm/save-fcm : Save latest device token (Shared-device & topic safe)
+  // 1. POST /fcm/save-fcm : Register app-scoped device token (dual-role safe)
   // --------------------------------------------------------------------------
   fastify.post(
     "/save-fcm",
     { preHandler: [verifyAuth] },
     async (req: FastifyRequest, reply: FastifyReply) => {
       try {
-        const { token, deviceType } = SaveFcmSchema.parse(req.body);
+        const { token, deviceType, platform, deviceId } = SaveFcmSchema.parse(
+          req.body,
+        );
         const userId = getSafeUserId(req);
+        const appContext = resolveAppContext(req);
         const now = new Date();
 
-        const { user, displacedUsers } = await db
+        const { user, displacedEntries, rotatedTokens } = await db
           .transaction()
           .execute(async (tx) => {
-            // 1. Clear token from any previous account on this device and return them
-            //    so we can also unsubscribe their Firebase topics
-            const displaced = await tx
-              .updateTable("users")
-              .set({
-                fcm_token: null,
-                updated_at: now,
-              })
-              .where("fcm_token", "=", token)
-              .where("id", "!=", userId)
-              .returning(["id", "mobile", "role"])
-              .execute();
-
-            // 2. Assign token to the current user
-            const updatedUser = await tx
-              .updateTable("users")
-              .set({
-                fcm_token: token,
-                updated_at: now,
-              })
+            // 1. Verify active user exists
+            const currentUser = await tx
+              .selectFrom("users")
+              .select(["id", "mobile"])
               .where("id", "=", userId)
-              .returning(["id", "mobile", "role"])
+              .where("deleted_at", "is", null)
               .executeTakeFirst();
 
-            return { user: updatedUser, displacedUsers: displaced };
+            if (!currentUser) {
+              return {
+                user: undefined,
+                displacedEntries: [],
+                rotatedTokens: [],
+              };
+            }
+
+            // 2. Find and remove this exact token from any previous account on a shared device
+            const displaced = await tx
+              .selectFrom("user_fcm_tokens")
+              .innerJoin("users", "users.id", "user_fcm_tokens.user_id")
+              .select([
+                "user_fcm_tokens.id as token_row_id",
+                "user_fcm_tokens.user_id",
+                "user_fcm_tokens.app_context",
+                "users.mobile",
+              ])
+              .where("user_fcm_tokens.token", "=", token)
+              .where("user_fcm_tokens.user_id", "!=", userId)
+              .where("user_fcm_tokens.is_active", "=", true)
+              .execute();
+
+            if (displaced.length > 0) {
+              await tx
+                .deleteFrom("user_fcm_tokens")
+                .where(
+                  "id",
+                  "in",
+                  displaced.map((d) => d.token_row_id),
+                )
+                .execute();
+            }
+
+            // Also clear legacy users.fcm_token from displaced accounts
+            await tx
+              .updateTable("users")
+              .set({ fcm_token: null, updated_at: now })
+              .where("fcm_token", "=", token)
+              .where("id", "!=", userId)
+              .execute();
+
+            // 3. Deactivate rotated old tokens on the same device & app
+            let staleOnSameDevice: { token: string }[] = [];
+            if (deviceId) {
+              staleOnSameDevice = await tx
+                .updateTable("user_fcm_tokens")
+                .set({ is_active: false, updated_at: now })
+                .where("user_id", "=", userId)
+                .where("app_context", "=", appContext)
+                .where("device_id", "=", deviceId)
+                .where("token", "!=", token)
+                .where("is_active", "=", true)
+                .returning(["token"])
+                .execute();
+            }
+
+            // 4. Upsert app-scoped token into user_fcm_tokens
+            await tx
+              .insertInto("user_fcm_tokens")
+              .values({
+                user_id: userId,
+                app_context: appContext,
+                token,
+                platform,
+                device_id: deviceId,
+                is_active: true,
+                last_used_at: now,
+                created_at: now,
+                updated_at: now,
+              })
+              .onConflict((oc) =>
+                oc.columns(["user_id", "app_context", "token"]).doUpdateSet({
+                  platform,
+                  device_id: deviceId,
+                  is_active: true,
+                  last_used_at: now,
+                  updated_at: now,
+                }),
+              )
+              .execute();
+
+            // 5. Keep legacy users.fcm_token mirrored for any unmigrated consumers
+            await tx
+              .updateTable("users")
+              .set({ fcm_token: token, updated_at: now })
+              .where("id", "=", userId)
+              .execute();
+
+            return {
+              user: currentUser,
+              displacedEntries: displaced,
+              rotatedTokens: staleOnSameDevice.map((r) => r.token),
+            };
           });
 
         if (!user) {
           return reply.status(404).send({ error: "Пользователь не найден" });
         }
 
-        // 3. Unsubscribe displaced accounts from their topics first
-        await Promise.all(
-          displacedUsers.map((prev) =>
+        // 6. Unsubscribe displaced accounts & rotated tokens from their app-scoped topics
+        await Promise.all([
+          ...displacedEntries.map((prev) =>
             publishStreamEvent(
               "FCM_TOKEN_UNREGISTERED",
               {
-                userId: prev.id,
+                userId: prev.user_id,
                 token,
                 mobile: prev.mobile ?? null,
-                role: prev.role ?? "CUSTOMER",
+                appContext: prev.app_context,
+                role: prev.app_context,
                 removedAt: now.toISOString(),
               },
               req,
             ),
           ),
-        );
+          ...rotatedTokens.map((oldToken) =>
+            publishStreamEvent(
+              "FCM_TOKEN_UNREGISTERED",
+              {
+                userId: user.id,
+                token: oldToken,
+                mobile: user.mobile ?? null,
+                appContext,
+                role: appContext,
+                removedAt: now.toISOString(),
+              },
+              req,
+            ),
+          ),
+        ]);
 
-        // 4. Register current user's token & topics
+        // 7. Register current user's app-scoped token & topics
         await publishStreamEvent(
           "FCM_TOKEN_REGISTERED",
           {
             userId: user.id,
             token,
             mobile: user.mobile ?? null,
-            role: user.role ?? req.userRole ?? "CUSTOMER",
+            appContext,
+            role: appContext,
             deviceType,
+            platform,
             registeredAt: now.toISOString(),
           },
           req,
         );
 
         req.log.info(
-          { userId, deviceType },
-          "FCM token registered successfully",
+          { userId, appContext, deviceType },
+          "App-scoped FCM token registered successfully",
         );
+
         return reply.status(200).send({
           message: "FCM token saved successfully",
+          appContext,
         });
       } catch (error: unknown) {
         return handleRouteError(error, req, reply, "Save FCM Error");
@@ -209,57 +347,120 @@ export default async function fcmRoutes(
   );
 
   // --------------------------------------------------------------------------
-  // 2. POST /fcm/remove-fcm : Remove token on Logout & Unsubscribe Topics
+  // 2. POST /fcm/remove-fcm : Remove token for CURRENT app on logout only
   // --------------------------------------------------------------------------
   fastify.post(
     "/remove-fcm",
     { preHandler: [verifyAuth] },
     async (req: FastifyRequest, reply: FastifyReply) => {
       try {
-        const { token } = RemoveFcmSchema.parse(req.body);
+        const { token, deviceId } = RemoveFcmSchema.parse(req.body);
         const userId = getSafeUserId(req);
+        const appContext = resolveAppContext(req);
         const now = new Date();
 
-        const existingUser = await db
-          .selectFrom("users")
-          .select(["id", "mobile", "fcm_token", "role"])
-          .where("id", "=", userId)
-          .executeTakeFirst();
+        const { user, removedTokens } = await db
+          .transaction()
+          .execute(async (tx) => {
+            const existingUser = await tx
+              .selectFrom("users")
+              .select(["id", "mobile", "fcm_token"])
+              .where("id", "=", userId)
+              .where("deleted_at", "is", null)
+              .executeTakeFirst();
 
-        if (!existingUser) {
+            if (!existingUser) {
+              return { user: undefined, removedTokens: [] as string[] };
+            }
+
+            // Scope removal strictly to (user_id, app_context) so logging out of
+            // one app never disrupts notifications for the other app.
+            let deleteQuery = tx
+              .deleteFrom("user_fcm_tokens")
+              .where("user_id", "=", userId)
+              .where("app_context", "=", appContext);
+
+            if (token) {
+              deleteQuery = deleteQuery.where("token", "=", token);
+            } else if (deviceId) {
+              deleteQuery = deleteQuery.where("device_id", "=", deviceId);
+            }
+
+            const deletedRows = await deleteQuery
+              .returning(["token"])
+              .execute();
+
+            const removedSet = new Set(deletedRows.map((r) => r.token));
+
+            // Backwards-compatible fallback if token only existed in legacy users.fcm_token
+            if (
+              removedSet.size === 0 &&
+              token &&
+              existingUser.fcm_token === token
+            ) {
+              removedSet.add(token);
+            }
+
+            // Keep legacy users.fcm_token accurate (point to another active token or null)
+            if (
+              existingUser.fcm_token &&
+              removedSet.has(existingUser.fcm_token)
+            ) {
+              const fallbackActive = await tx
+                .selectFrom("user_fcm_tokens")
+                .select(["token"])
+                .where("user_id", "=", userId)
+                .where("is_active", "=", true)
+                .orderBy("last_used_at", "desc")
+                .executeTakeFirst();
+
+              await tx
+                .updateTable("users")
+                .set({
+                  fcm_token: fallbackActive?.token ?? null,
+                  updated_at: now,
+                })
+                .where("id", "=", userId)
+                .execute();
+            }
+
+            return {
+              user: existingUser,
+              removedTokens: Array.from(removedSet),
+            };
+          });
+
+        if (!user) {
           return reply.status(404).send({ error: "Пользователь не найден" });
         }
 
-        const tokenToRemove = token ?? existingUser.fcm_token;
-
-        // Only nullify if the token matches the active device token
-        if (tokenToRemove && existingUser.fcm_token === tokenToRemove) {
-          const result = await db
-            .updateTable("users")
-            .set({
-              fcm_token: null,
-              updated_at: now,
-            })
-            .where("id", "=", userId)
-            .where("fcm_token", "=", tokenToRemove)
-            .executeTakeFirst();
-
-          if (Number(result.numUpdatedRows) > 0) {
-            await publishStreamEvent(
+        await Promise.all(
+          removedTokens.map((removedToken) =>
+            publishStreamEvent(
               "FCM_TOKEN_UNREGISTERED",
               {
-                userId,
-                token: tokenToRemove,
-                mobile: existingUser.mobile ?? null,
-                role: existingUser.role ?? req.userRole ?? "CUSTOMER",
+                userId: user.id,
+                token: removedToken,
+                mobile: user.mobile ?? null,
+                appContext,
+                role: appContext,
                 removedAt: now.toISOString(),
               },
               req,
-            );
-          }
-        }
+            ),
+          ),
+        );
 
-        return reply.status(200).send({ message: "FCM token removed" });
+        req.log.info(
+          { userId, appContext, removedCount: removedTokens.length },
+          "App-scoped FCM token(s) removed",
+        );
+
+        return reply.status(200).send({
+          message: "FCM token removed",
+          appContext,
+          removedCount: removedTokens.length,
+        });
       } catch (error: unknown) {
         return handleRouteError(error, req, reply, "Remove FCM Error");
       }
@@ -267,7 +468,7 @@ export default async function fcmRoutes(
   );
 
   // --------------------------------------------------------------------------
-  // 3. GET /fcm/status : Check if current user has an active push token
+  // 3. GET /fcm/status : Check active push tokens for CURRENT app context
   // --------------------------------------------------------------------------
   fastify.get(
     "/status",
@@ -275,15 +476,20 @@ export default async function fcmRoutes(
     async (req: FastifyRequest, reply: FastifyReply) => {
       try {
         const userId = getSafeUserId(req);
+        const appContext = resolveAppContext(req);
 
-        const user = await db
-          .selectFrom("users")
-          .select(["fcm_token"])
-          .where("id", "=", userId)
-          .executeTakeFirst();
+        const activeTokens = await db
+          .selectFrom("user_fcm_tokens")
+          .select(["id"])
+          .where("user_id", "=", userId)
+          .where("app_context", "=", appContext)
+          .where("is_active", "=", true)
+          .execute();
 
         return reply.status(200).send({
-          hasActiveToken: Boolean(user?.fcm_token),
+          hasActiveToken: activeTokens.length > 0,
+          activeTokenCount: activeTokens.length,
+          appContext,
         });
       } catch (error: unknown) {
         return handleRouteError(error, req, reply, "Check FCM Status Error");

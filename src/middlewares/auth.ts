@@ -2,52 +2,98 @@ import { FastifyRequest, FastifyReply } from "fastify";
 import jwt from "jsonwebtoken";
 import dotenv from "dotenv";
 import { db } from "../db/index.js";
+import type { AppContext, UserRole } from "../db/types.js";
 
 dotenv.config();
 
-const JWT_SECRET = process.env.JWT_SECRET || "supersecretjwtkey";
+const ALL_USER_ROLES = new Set<UserRole>([
+  "ADMINISTRATOR",
+  "CUSTOMER",
+  "WORKER",
+  "SUPPORT",
+]);
 
-// Tell Fastify's request object about our custom properties
+function getJwtSecret(): string {
+  const secret = process.env.JWT_SECRET;
+  if (!secret && process.env.NODE_ENV === "production") {
+    throw new Error("JWT_SECRET must be set in production");
+  }
+  return secret || "supersecretjwtkey";
+}
+
+function isUserRole(val: unknown): val is UserRole {
+  return typeof val === "string" && ALL_USER_ROLES.has(val as UserRole);
+}
+
+function resolveUserRoles(user: {
+  role: UserRole;
+  roles?: UserRole[] | null;
+}): UserRole[] {
+  const list =
+    Array.isArray(user.roles) && user.roles.length > 0
+      ? user.roles
+      : [user.role];
+  return Array.from(new Set(list));
+}
+
+// Extend FastifyRequest with unified multi-role identity properties
 declare module "fastify" {
   interface FastifyRequest {
     userId?: string | number;
-    userRole?: string;
+    /** Active role for the current app session (backwards-compatible alias for activeRole) */
+    userRole?: UserRole;
+    /** Explicit active app role ('CUSTOMER' | 'WORKER' | 'ADMINISTRATOR' | 'SUPPORT') */
+    activeRole?: UserRole;
+    /** All roles granted to this user in PostgreSQL (users.roles) */
+    userRoles?: UserRole[];
   }
 }
 
-// Keeping your interface for backward compatibility in your codebase
+// Kept for backward compatibility across existing route handlers
 export interface AuthenticatedRequest extends FastifyRequest {
   userId?: string | number;
-  userRole?: string;
+  userRole?: UserRole;
+  activeRole?: UserRole;
+  userRoles?: UserRole[];
 }
 
-// Type for the decoded token payload
 interface JwtPayload {
-  id: string | number;
-  role: string;
+  id?: string | number;
+  userId?: string | number;
+  role?: string;
+  activeRole?: string;
+  roles?: string[];
 }
 
-/**
- * Extracts the JWT token from the Authorization header or query parameters.
- */
 function extractToken(request: FastifyRequest): string | null {
   const authHeader = request.headers.authorization;
-
   if (authHeader && authHeader.startsWith("Bearer ")) {
-    return authHeader.split(" ")[1];
+    const token = authHeader.slice(7).trim();
+    if (token.length > 0) return token;
   }
 
-  // Fastify types query as unknown by default, so we cast it safely
-  const query = request.query as { token?: string };
-  if (query && query.token) {
-    return query.token;
+  const query = request.query as { token?: unknown } | undefined;
+  if (typeof query?.token === "string" && query.token.trim().length > 0) {
+    return query.token.trim();
   }
 
   return null;
 }
 
+function extractHeaderAppContext(request: FastifyRequest): AppContext | null {
+  const raw = request.headers["x-app-context"];
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (!val) return null;
+  const upper = val.trim().toUpperCase();
+  if (upper === "CUSTOMER" || upper === "WORKER" || upper === "ADMINISTRATOR") {
+    return upper;
+  }
+  return null;
+}
+
 /**
- * Middleware to enforce authentication. Rejects if no valid token is found.
+ * Enforces JWT authentication and verifies live account status,
+ * PostgreSQL `users.roles`, and per-app `activeRole` isolation.
  */
 export const verifyAuth = async (
   request: FastifyRequest,
@@ -57,109 +103,213 @@ export const verifyAuth = async (
     const token = extractToken(request);
 
     if (!token) {
-      return reply.status(403).send({
-        status: "error",
+      return reply.status(401).send({
+        error: "Требуется авторизация",
         message: "Unauthorized: missing authentication token",
       });
     }
 
-    // 1. Verify the token using the secret from your environment config
-    const decoded = jwt.verify(token, JWT_SECRET, {
-      algorithms: ["HS256"], // Must be an array
+    const decoded = jwt.verify(token, getJwtSecret(), {
+      algorithms: ["HS256"],
     }) as JwtPayload;
 
-    // 2. REJECT IF NO IDENTITY FOUND IN TOKEN
-    if (!decoded || !decoded.id) {
+    const rawId = decoded?.id ?? decoded?.userId;
+    if (!rawId) {
       return reply.status(401).send({
-        error: "Unauthorized",
+        error: "Некорректный токен авторизации",
         message: "Access Denied: Missing user identification in token.",
       });
     }
 
-    // 3. Database Check: Ensure the user's account is still ACTIVE
-    // (Prevents blocked workers from continuing to use valid JWTs)
+    const userId = String(rawId);
+
     const user = await db
       .selectFrom("users")
-      .select(["auth_status"])
-      .where("id", "=", String(decoded.id))
+      .select(["id", "role", "roles", "auth_status"])
+      .where("id", "=", userId)
+      .where("deleted_at", "is", null)
       .executeTakeFirst();
 
-    if (!user || user.auth_status !== "ACTIVE") {
-      return reply.status(403).send({
-        error: "Forbidden",
-        message: `Access Denied: Account is ${user ? user.auth_status.toLowerCase() : "missing"}.`,
+    if (!user) {
+      return reply.status(401).send({
+        error: "Пользователь не найден",
+        message: "Unauthorized: account not found.",
       });
     }
 
-    // 4. Attach identity to the Fastify request object
-    request.userId = decoded.id;
-    request.userRole = decoded.role;
-  } catch (error: any) {
-    request.log.error("Auth Middleware Error:", error);
+    const dbRoles = resolveUserRoles(user);
+    const tokenActiveRaw = decoded.activeRole ?? decoded.role;
+    const activeRole: UserRole = isUserRole(tokenActiveRaw)
+      ? tokenActiveRaw
+      : user.role;
+
+    // Verify the user still holds this role in PostgreSQL
+    if (!dbRoles.includes(activeRole)) {
+      request.log.warn(
+        { userId, activeRole, dbRoles, url: request.url },
+        "verifyAuth rejected: activeRole not present in users.roles",
+      );
+      return reply.status(403).send({
+        code: "ROLE_NOT_ENABLED",
+        error: "Доступ запрещен для текущей роли",
+        message: "Forbidden: active role is not enabled on this account.",
+      });
+    }
+
+    // Optional cross-app guard if Flutter sends X-App-Context header
+    const headerContext = extractHeaderAppContext(request);
+    if (headerContext && headerContext !== activeRole) {
+      request.log.warn(
+        { userId, activeRole, headerContext, url: request.url },
+        "verifyAuth rejected: X-App-Context does not match token activeRole",
+      );
+      return reply.status(403).send({
+        code: "APP_CONTEXT_MISMATCH",
+        error: "Токен выдан для другого приложения. Выполните вход заново.",
+        message: "Forbidden: token activeRole does not match app context.",
+      });
+    }
+
+    // Account status check (matches /login worker onboarding exception)
+    if (user.auth_status === "DELETED") {
+      return reply.status(403).send({
+        code: "ACCOUNT_DELETED",
+        error: "Аккаунт удален",
+        message: "Access Denied: Account is deleted.",
+      });
+    }
+
+    if (user.auth_status === "BLOCKED") {
+      if (activeRole === "WORKER") {
+        const workerProfile = await db
+          .selectFrom("workers")
+          .select(["moderation_status"])
+          .where("user_id", "=", user.id)
+          .executeTakeFirst();
+
+        if (!workerProfile || workerProfile.moderation_status === "APPROVED") {
+          return reply.status(403).send({
+            code: "ACCOUNT_BLOCKED",
+            error: "Аккаунт заблокирован администратором",
+            message: "Access Denied: Account is blocked.",
+          });
+        }
+      } else {
+        return reply.status(403).send({
+          code: "ACCOUNT_BLOCKED",
+          error: "Аккаунт заблокирован",
+          message: "Access Denied: Account is blocked.",
+        });
+      }
+    } else if (user.auth_status !== "ACTIVE") {
+      return reply.status(403).send({
+        code: "ACCOUNT_INACTIVE",
+        error: "Аккаунт не активирован. Подтвердите вход по коду.",
+        message: `Access Denied: Account is ${user.auth_status.toLowerCase()}.`,
+      });
+    }
+
+    request.userId = user.id;
+    request.userRoles = dbRoles;
+    request.activeRole = activeRole;
+    request.userRole = activeRole;
+  } catch (error: unknown) {
+    request.log.warn({ err: error, url: request.url }, "Auth Middleware Error");
     return reply.status(401).send({
-      error: "Unauthorized",
+      error: "Недействительный или просроченный токен авторизации",
       message: "Invalid or expired authentication token.",
     });
   }
 };
 
 /**
- * Middleware for optional authentication.
- * If a token is provided, it processes it. If not, it lets the request pass as a guest.
+ * Optional authentication.
+ * Attaches identity if a valid active token is present; otherwise continues as guest.
  */
 export const verifyOptionalAuth = async (
   request: FastifyRequest,
-  reply: FastifyReply, // Added reply to match Fastify preHandler signature
+  _reply: FastifyReply,
 ) => {
   try {
     const token = extractToken(request);
-
-    // If no token is provided, just return and let the route proceed as guest
     if (!token) return;
 
-    const decoded = jwt.verify(token, JWT_SECRET, {
+    const decoded = jwt.verify(token, getJwtSecret(), {
       algorithms: ["HS256"],
     }) as JwtPayload;
 
-    if (decoded && decoded.id) {
-      // Optional DB check to prevent blocked users from acting as logged-in users
-      const user = await db
-        .selectFrom("users")
-        .select(["auth_status"])
-        .where("id", "=", String(decoded.id))
-        .executeTakeFirst();
+    const rawId = decoded?.id ?? decoded?.userId;
+    if (!rawId) return;
 
-      if (user && user.auth_status === "ACTIVE") {
-        request.userId = decoded.id;
-        request.userRole = decoded.role;
-      }
-    }
-  } catch (error: any) {
-    // We intentionally do not reject the request here.
-    // If the token is invalid/expired, they just proceed as a guest.
+    const user = await db
+      .selectFrom("users")
+      .select(["id", "role", "roles", "auth_status"])
+      .where("id", "=", String(rawId))
+      .where("deleted_at", "is", null)
+      .executeTakeFirst();
+
+    if (!user || user.auth_status !== "ACTIVE") return;
+
+    const dbRoles = resolveUserRoles(user);
+    const tokenActiveRaw = decoded.activeRole ?? decoded.role;
+    const activeRole: UserRole = isUserRole(tokenActiveRaw)
+      ? tokenActiveRaw
+      : user.role;
+
+    if (!dbRoles.includes(activeRole)) return;
+
+    const headerContext = extractHeaderAppContext(request);
+    if (headerContext && headerContext !== activeRole) return;
+
+    request.userId = user.id;
+    request.userRoles = dbRoles;
+    request.activeRole = activeRole;
+    request.userRole = activeRole;
+  } catch (error: unknown) {
     request.log.warn(
-      "Optional Auth Middleware Error (Invalid Token):",
-      error.message,
+      { err: error, url: request.url },
+      "Optional Auth Middleware Error (Invalid Token)",
     );
   }
 };
 
 /**
- * Middleware factory to restrict access based on user roles.
- * Must be used AFTER verifyAuth.
- * @param allowedRoles - Array of roles allowed to access the route.
+ * Restricts route access to specific roles.
+ * Must run AFTER `verifyAuth`.
+ * Enforces BOTH DB capability (`userRoles`) and current app session (`activeRole`).
  */
-export const requireRole = (allowedRoles: string[]) => {
+export const requireRole = (allowedRoles: readonly UserRole[] | string[]) => {
   return async (req: FastifyRequest, reply: FastifyReply) => {
-    // If userId isn't present, verifyAuth wasn't called or failed
     if (!req.userId) {
-      return reply.status(401).send({ message: "Unauthorized" });
+      return reply.status(401).send({
+        error: "Требуется авторизация",
+        message: "Unauthorized",
+      });
     }
 
-    if (!req.userRole || !allowedRoles.includes(req.userRole)) {
-      return reply
-        .status(403)
-        .send({ message: "Forbidden: Insufficient permissions" });
+    const activeRole = req.activeRole ?? req.userRole;
+    const roles = req.userRoles ?? (activeRole ? [activeRole] : []);
+
+    const hasCapability = roles.some((r) => allowedRoles.includes(r));
+    const matchesActiveSession =
+      activeRole != null && allowedRoles.includes(activeRole);
+
+    if (!hasCapability || !matchesActiveSession) {
+      req.log.warn(
+        {
+          url: req.url,
+          userId: req.userId,
+          activeRole,
+          userRoles: roles,
+          allowedRoles,
+        },
+        "requireRole rejected request with 403",
+      );
+      return reply.status(403).send({
+        code: "FORBIDDEN_ROLE",
+        error: "Недостаточно прав для выполнения этого действия",
+        message: "Forbidden: Insufficient permissions",
+      });
     }
   };
 };

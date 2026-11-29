@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Redis } from "ioredis";
 import type { MessagingTopicManagementResponse } from "firebase-admin/messaging";
 import { db } from "../db/index.js";
+import type { AppContext } from "../db/types.js";
 import { messaging } from "../libs/firebase.js";
 import { redis } from "../libs/redis.js";
 import { FCM_TOPICS, getUserTopic } from "../services/notification.js";
@@ -17,8 +18,14 @@ const CONSUMER_NAME = `fcm-worker-${os.hostname()}-${process.pid}`;
 
 const BLOCK_MS = 5000;
 const BATCH_SIZE = 20;
-const CLAIM_IDLE_MS = 60_000; // Reclaim messages stuck for > 60s
+const CLAIM_IDLE_MS = 60_000; // Reclaim messages stuck longer than 60s
 const MAX_DELIVERY_ATTEMPTS = 5;
+
+const ALL_APP_CONTEXTS: readonly AppContext[] = [
+  "CUSTOMER",
+  "WORKER",
+  "ADMINISTRATOR",
+];
 
 const ALL_ROLE_TOPICS: readonly string[] = [
   FCM_TOPICS.CUSTOMER,
@@ -26,12 +33,25 @@ const ALL_ROLE_TOPICS: readonly string[] = [
   FCM_TOPICS.ADMIN,
 ];
 
-function getRoleTopic(role: string): string {
-  switch (role.toUpperCase()) {
+function resolveAppContext(raw: {
+  appContext?: string | null;
+  role?: string | null;
+}): AppContext {
+  const candidate = (raw.appContext ?? raw.role ?? "CUSTOMER")
+    .trim()
+    .toUpperCase();
+  if (candidate === "WORKER") return "WORKER";
+  if (candidate === "ADMINISTRATOR" || candidate === "SUPPORT") {
+    return "ADMINISTRATOR";
+  }
+  return "CUSTOMER";
+}
+
+function getRoleTopic(appContext: AppContext): string {
+  switch (appContext) {
     case "WORKER":
       return FCM_TOPICS.WORKER;
     case "ADMINISTRATOR":
-    case "SUPPORT":
       return FCM_TOPICS.ADMIN;
     default:
       return FCM_TOPICS.CUSTOMER;
@@ -42,18 +62,21 @@ function getRoleTopic(role: string): string {
 // 2. ZOD PAYLOAD SCHEMAS & ERRORS
 // ============================================================================
 const FcmRegisteredPayloadSchema = z.object({
-  userId: z.string().uuid(),
+  userId: z.string().trim().min(1),
   token: z.string().trim().min(10).max(512),
   mobile: z.string().nullable().optional(),
+  appContext: z.string().nullable().optional(),
   role: z.string().default("CUSTOMER"),
   deviceType: z.enum(["ANDROID", "IOS", "WEB"]).optional(),
+  platform: z.enum(["android", "ios", "web"]).optional(),
   registeredAt: z.string().optional(),
 });
 
 const FcmUnregisteredPayloadSchema = z.object({
-  userId: z.string().uuid(),
+  userId: z.string().trim().min(1),
   token: z.string().trim().min(10).max(512),
   mobile: z.string().nullable().optional(),
+  appContext: z.string().nullable().optional(),
   role: z.string().default("CUSTOMER"),
   removedAt: z.string().optional(),
 });
@@ -112,12 +135,21 @@ function isPermanentPermissionOrAuthError(
 }
 
 async function clearDeadToken(userId: string, token: string): Promise<void> {
-  await db
-    .updateTable("users")
-    .set({ fcm_token: null, updated_at: new Date() })
-    .where("id", "=", userId)
-    .where("fcm_token", "=", token)
-    .execute();
+  const now = new Date();
+  await Promise.allSettled([
+    db
+      .updateTable("user_fcm_tokens")
+      .set({ is_active: false, updated_at: now })
+      .where("user_id", "=", userId)
+      .where("token", "=", token)
+      .execute(),
+    db
+      .updateTable("users")
+      .set({ fcm_token: null, updated_at: now })
+      .where("id", "=", userId)
+      .where("fcm_token", "=", token)
+      .execute(),
+  ]);
 }
 
 async function safeTopicOp(
@@ -143,7 +175,6 @@ async function safeTopicOp(
 
   const details = res.errors.map((e) => e.error.message).join("; ");
 
-  // Non-fatal cleanup (e.g., unsubscribing from other role topics)
   if (options.bestEffort) {
     console.warn(
       `⚠️ Non-fatal FCM ${action} warning for topic ${topic}: ${details}`,
@@ -151,7 +182,6 @@ async function safeTopicOp(
     return { deadToken: false };
   }
 
-  // IAM/auth failures won't fix themselves via retries -> fail fast
   if (isPermanentPermissionOrAuthError(res)) {
     throw new PermanentFcmError(
       `FCM ${action} permission/auth error for topic ${topic}: ${details}`,
@@ -162,14 +192,15 @@ async function safeTopicOp(
 }
 
 // ============================================================================
-// 4. EVENT HANDLERS
+// 4. EVENT HANDLERS (APP-CONTEXT SCOPED)
 // ============================================================================
 async function handleFcmRegistered(rawPayload: unknown): Promise<void> {
   const data = FcmRegisteredPayloadSchema.parse(rawPayload);
-  const activeRoleTopic = getRoleTopic(data.role);
-  const userTopic = getUserTopic(data.mobile ?? null);
+  const appContext = resolveAppContext(data);
+  const activeRoleTopic = getRoleTopic(appContext);
+  const appScopedUserTopic = getUserTopic(data.mobile ?? null, appContext);
 
-  // 1. Subscribe to current role topic first (required)
+  // 1. Subscribe to this app's role broadcast topic
   const roleRes = await safeTopicOp(
     "subscribe",
     data.token,
@@ -178,20 +209,34 @@ async function handleFcmRegistered(rawPayload: unknown): Promise<void> {
   );
   if (roleRes.deadToken) return;
 
-  // 2. Subscribe to personal phone-based fallback topic
-  if (userTopic) {
+  // 2. Subscribe to this app's personal fallback topic (e.g. user_9991234567_worker)
+  if (appScopedUserTopic) {
     const userRes = await safeTopicOp(
       "subscribe",
       data.token,
-      userTopic,
+      appScopedUserTopic,
       data.userId,
     );
     if (userRes.deadToken) return;
   }
 
-  // 3. Best-effort cleanup of OTHER role topics (never fails registration)
-  const staleRoleTopics = ALL_ROLE_TOPICS.filter((t) => t !== activeRoleTopic);
-  for (const staleTopic of staleRoleTopics) {
+  // 3. Best-effort cleanup of OTHER app topics and legacy unscoped personal topic
+  const staleTopics = new Set<string>(
+    ALL_ROLE_TOPICS.filter((t) => t !== activeRoleTopic),
+  );
+
+  if (data.mobile) {
+    const legacyTopic = getUserTopic(data.mobile, null);
+    if (legacyTopic) staleTopics.add(legacyTopic);
+
+    for (const ctx of ALL_APP_CONTEXTS) {
+      if (ctx === appContext) continue;
+      const otherPersonal = getUserTopic(data.mobile, ctx);
+      if (otherPersonal) staleTopics.add(otherPersonal);
+    }
+  }
+
+  for (const staleTopic of staleTopics) {
     const { deadToken } = await safeTopicOp(
       "unsubscribe",
       data.token,
@@ -205,11 +250,15 @@ async function handleFcmRegistered(rawPayload: unknown): Promise<void> {
 
 async function handleFcmUnregistered(rawPayload: unknown): Promise<void> {
   const data = FcmUnregisteredPayloadSchema.parse(rawPayload);
-  const userTopic = getUserTopic(data.mobile ?? null);
+  const appContext = resolveAppContext(data);
 
   const topicsToRemove = new Set<string>(ALL_ROLE_TOPICS);
-  if (userTopic) {
-    topicsToRemove.add(userTopic);
+
+  if (data.mobile) {
+    const scopedTopic = getUserTopic(data.mobile, appContext);
+    const legacyTopic = getUserTopic(data.mobile, null);
+    if (scopedTopic) topicsToRemove.add(scopedTopic);
+    if (legacyTopic) topicsToRemove.add(legacyTopic);
   }
 
   for (const topic of topicsToRemove) {
@@ -440,7 +489,6 @@ export class FcmStreamConsumer {
     } catch (err: unknown) {
       const reason = getErrorMessage(err);
 
-      // Schema or permanent IAM/config errors -> DLQ immediately (no retry loop)
       if (err instanceof z.ZodError) {
         await this.sendToDlq(
           entryId,

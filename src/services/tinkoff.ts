@@ -4,38 +4,48 @@ import axios, { AxiosInstance } from "axios";
 // ========================================================
 // ENVIRONMENT CONFIGURATION
 // ========================================================
-const EACQ_API_URL =
-  process.env.TINKOFF_EACQ_URL || "https://securepay.tinkoff.ru/v2";
-const E2C_API_URL =
-  process.env.TINKOFF_E2C_URL || "https://securepay.tinkoff.ru/e2c/v2";
-const BUSINESS_API_URL =
+const EACQ_API_URL = (
+  process.env.TINKOFF_EACQ_URL || "https://securepay.tinkoff.ru/v2"
+).replace(/\/$/, "");
+const E2C_API_URL = (
+  process.env.TINKOFF_E2C_URL || "https://securepay.tinkoff.ru/e2c/v2"
+).replace(/\/$/, "");
+const BUSINESS_API_URL = (
   process.env.TINKOFF_BUSINESS_URL ||
-  "https://business.tinkoff.ru/openapi/api/v1";
+  "https://business.tinkoff.ru/openapi/api/v1"
+).replace(/\/$/, "");
 
 export const TINKOFF_CONFIG = {
   // Standard Acquiring terminal (with Safe Deal / Nominal Account enabled)
-  terminalKey: process.env.TINKOFF_TERMINAL_KEY || "",
-  password: process.env.TINKOFF_PASSWORD || "",
+  terminalKey: (process.env.TINKOFF_TERMINAL_KEY || "").trim(),
+  password: (process.env.TINKOFF_PASSWORD || "").trim(),
 
   // E2C Payout terminal (separate terminal key issued by T-Bank for Safe Deal payouts)
-  e2cTerminalKey: process.env.TINKOFF_E2C_TERMINAL_KEY || "",
-  e2cPassword:
-    process.env.TINKOFF_E2C_PASSWORD || process.env.TINKOFF_PASSWORD || "",
+  e2cTerminalKey: (process.env.TINKOFF_E2C_TERMINAL_KEY || "").trim(),
+  e2cPassword: (
+    process.env.TINKOFF_E2C_PASSWORD ||
+    process.env.TINKOFF_PASSWORD ||
+    ""
+  ).trim(),
   e2cPrivateKeyPem: (process.env.TINKOFF_E2C_PRIVATE_KEY || "").replace(
     /\\n/g,
     "\n",
   ),
-  e2cCertSerialNumber: process.env.TINKOFF_E2C_CERT_SERIAL || "",
+  e2cCertSerialNumber: (process.env.TINKOFF_E2C_CERT_SERIAL || "").trim(),
 
   // T-Bank Business OpenAPI (for B2B IP/OOO Invoices)
-  businessToken: process.env.TINKOFF_BUSINESS_TOKEN || "",
-  platformAccountNumber: process.env.TINKOFF_BUSINESS_ACCOUNT || "",
+  businessToken: (process.env.TINKOFF_BUSINESS_TOKEN || "").trim(),
+  platformAccountNumber: (process.env.TINKOFF_BUSINESS_ACCOUNT || "").trim(),
 
   // Platform tax & commission settings
   commissionRateBps: Number(process.env.PLATFORM_COMMISSION_BPS || 1000), // 10%
-  platformTaxSystem: process.env.PLATFORM_TAX_SYSTEM || "usn_income", // 6% USN on commission only
+  platformTaxSystem: process.env.PLATFORM_TAX_SYSTEM || "usn_income",
   platformVat: process.env.PLATFORM_VAT || "none",
-  webhookBaseUrl: process.env.API_PUBLIC_URL || "https://api.klinciti.ru",
+  webhookBaseUrl: (
+    process.env.API_PUBLIC_URL || "https://api.klinciti.ru"
+  ).replace(/\/$/, ""),
+  successUrl: (process.env.TINKOFF_SUCCESS_URL || "").trim(),
+  failUrl: (process.env.TINKOFF_FAIL_URL || "").trim(),
 };
 
 export interface VerifiedCardTerminal {
@@ -52,11 +62,6 @@ const httpClient: AxiosInstance = axios.create({
 // 1. ACQUIRING v2 TOKEN GENERATION & TIMING-SAFE VERIFICATION
 // ========================================================
 
-/**
- * Generates T-Bank Acquiring v2 SHA-256 Token.
- * Rules: Take only root-level scalar values (exclude Token, Receipt, DATA, Shops, Items),
- * add Password, sort keys alphabetically, concatenate string values, and SHA-256 hash.
- */
 export function generateAcquiringToken(
   payload: Record<string, unknown>,
   password: string = TINKOFF_CONFIG.password,
@@ -65,7 +70,7 @@ export function generateAcquiringToken(
 
   for (const [key, value] of Object.entries(payload)) {
     if (key === "Token" || value === undefined || value === null) continue;
-    if (typeof value === "object") continue; // Skip nested objects/arrays
+    if (typeof value === "object") continue;
     fields[key] = String(value);
   }
 
@@ -77,16 +82,12 @@ export function generateAcquiringToken(
   return crypto.createHash("sha256").update(concatenated, "utf8").digest("hex");
 }
 
-/**
- * Verifies incoming T-Bank webhook Token using constant-time comparison
- * to prevent timing side-channel attacks.
- */
 export function verifyAcquiringWebhookToken(
   payload: Record<string, unknown>,
   password: string = TINKOFF_CONFIG.password,
 ): boolean {
   const incomingToken = String(payload.Token || "");
-  if (!incomingToken) return false;
+  if (!incomingToken || !password) return false;
 
   const expectedToken = generateAcquiringToken(payload, password);
   const a = Buffer.from(incomingToken, "utf8");
@@ -96,10 +97,6 @@ export function verifyAcquiringWebhookToken(
   return crypto.timingSafeEqual(a, b);
 }
 
-/**
- * Verifies a T-Bank AddCard webhook against the matching terminal's password
- * (Acquiring v2 for Customers, E2C v2 for Workers) using timing-safe comparison.
- */
 export function verifyCardWebhookSignature(
   payload: Record<string, unknown>,
 ): VerifiedCardTerminal | null {
@@ -127,13 +124,15 @@ export function verifyCardWebhookSignature(
 // 2. E2C v2 RSA SIGNATURE (REQUIRED FOR NOMINAL ACCOUNT PAYOUTS)
 // ========================================================
 
-/**
- * Signs T-Bank E2C v2 requests using SHA-256 Digest + RSA Private Key Signature
- * as required by T-Bank Safe Deal E2C specification.
- */
 function signE2CPayload(
   payload: Record<string, unknown>,
 ): Record<string, unknown> {
+  if (!TINKOFF_CONFIG.e2cPrivateKeyPem || !TINKOFF_CONFIG.e2cCertSerialNumber) {
+    throw new Error(
+      "Missing TINKOFF_E2C_PRIVATE_KEY or TINKOFF_E2C_CERT_SERIAL in environment",
+    );
+  }
+
   const scalarFields: Record<string, string> = {};
 
   for (const [key, value] of Object.entries(payload)) {
@@ -178,36 +177,51 @@ function signE2CPayload(
 // 3. API CALLERS
 // ========================================================
 
-export async function callAcquiringApi<T = any>(
+export async function callAcquiringApi<T = Record<string, unknown>>(
   endpoint: string,
   payload: Record<string, unknown>,
 ): Promise<T> {
+  if (!TINKOFF_CONFIG.terminalKey || !TINKOFF_CONFIG.password) {
+    throw new Error(
+      "Missing TINKOFF_TERMINAL_KEY or TINKOFF_PASSWORD in environment",
+    );
+  }
+
+  const cleanEndpoint = endpoint.replace(/^\//, "");
   const body = {
     TerminalKey: TINKOFF_CONFIG.terminalKey,
     ...payload,
   };
   const token = generateAcquiringToken(body, TINKOFF_CONFIG.password);
 
-  const { data } = await httpClient.post<T>(`${EACQ_API_URL}/${endpoint}`, {
-    ...body,
-    Token: token,
-  });
+  const { data } = await httpClient.post<T>(
+    `${EACQ_API_URL}/${cleanEndpoint}`,
+    {
+      ...body,
+      Token: token,
+    },
+  );
 
-  if ((data as any)?.Success === false) {
+  const raw = data as Record<string, unknown> | null;
+  if (raw?.Success === false) {
     const errMsg =
-      (data as any)?.Details ||
-      (data as any)?.Message ||
-      `T-Bank Acquiring error ${(data as any)?.ErrorCode}`;
+      String(raw.Details || raw.Message || "") ||
+      `T-Bank Acquiring error ${String(raw.ErrorCode ?? "UNKNOWN")}`;
     throw new Error(errMsg);
   }
 
   return data;
 }
 
-export async function callE2CApi<T = any>(
+export async function callE2CApi<T = Record<string, unknown>>(
   endpoint: string,
   payload: Record<string, unknown>,
 ): Promise<T> {
+  if (!TINKOFF_CONFIG.e2cTerminalKey) {
+    throw new Error("Missing TINKOFF_E2C_TERMINAL_KEY in environment");
+  }
+
+  const cleanEndpoint = endpoint.replace(/^\//, "");
   const baseBody = {
     TerminalKey: TINKOFF_CONFIG.e2cTerminalKey,
     ...payload,
@@ -215,26 +229,30 @@ export async function callE2CApi<T = any>(
 
   const signedBody = signE2CPayload(baseBody);
   const { data } = await httpClient.post<T>(
-    `${E2C_API_URL}/${endpoint}`,
+    `${E2C_API_URL}/${cleanEndpoint}`,
     signedBody,
   );
 
-  if ((data as any)?.Success === false) {
+  const raw = data as Record<string, unknown> | null;
+  if (raw?.Success === false) {
     const errMsg =
-      (data as any)?.Details ||
-      (data as any)?.Message ||
-      `T-Bank E2C error ${(data as any)?.ErrorCode}`;
+      String(raw.Details || raw.Message || "") ||
+      `T-Bank E2C error ${String(raw.ErrorCode ?? "UNKNOWN")}`;
     throw new Error(errMsg);
   }
 
   return data;
 }
 
-export async function callBusinessApi<T = any>(
+export async function callBusinessApi<T = Record<string, unknown>>(
   method: "GET" | "POST",
   endpoint: string,
   payload?: Record<string, unknown>,
 ): Promise<T> {
+  if (!TINKOFF_CONFIG.businessToken) {
+    throw new Error("Missing TINKOFF_BUSINESS_TOKEN in environment");
+  }
+
   const { data } = await httpClient.request<T>({
     method,
     url: `${BUSINESS_API_URL}${endpoint}`,

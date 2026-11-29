@@ -1,6 +1,8 @@
 import { FastifyInstance, FastifyReply } from "fastify";
+import { sql } from "kysely";
 import { z } from "zod";
 import { db } from "../db/index.js";
+import type { AppContext } from "../db/types.js";
 import { AuthenticatedRequest, verifyAuth } from "../middlewares/auth.js";
 
 const NotificationIdParamSchema = z.object({
@@ -11,6 +13,19 @@ const PaginationQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   offset: z.coerce.number().int().min(0).default(0),
 });
+
+function resolveAppContext(req: AuthenticatedRequest): AppContext {
+  const active = (req.activeRole ?? req.userRole ?? "CUSTOMER")
+    .toString()
+    .trim()
+    .toUpperCase();
+
+  if (active === "WORKER") return "WORKER";
+  if (active === "ADMINISTRATOR" || active === "SUPPORT") {
+    return "ADMINISTRATOR";
+  }
+  return "CUSTOMER";
+}
 
 function parseNotificationData(raw: unknown): Record<string, unknown> | null {
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -31,7 +46,7 @@ function parseNotificationData(raw: unknown): Record<string, unknown> | null {
 
 export default async function notificationRoutes(fastify: FastifyInstance) {
   // --------------------------------------------------------
-  // 1. GET / : Fetch Notifications for Current User
+  // 1. GET / : Fetch App-Scoped Notifications for Current User
   // --------------------------------------------------------
   fastify.get(
     "/",
@@ -39,6 +54,7 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
     async (req: AuthenticatedRequest, reply: FastifyReply) => {
       try {
         const userId = String(req.userId!);
+        const appContext = resolveAppContext(req);
         const { limit, offset } = PaginationQuerySchema.parse(req.query ?? {});
 
         const rows = await db
@@ -46,6 +62,7 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
           .select([
             "id",
             "user_id",
+            "app_context",
             "title",
             "message",
             "type",
@@ -55,6 +72,12 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
             "created_at",
           ])
           .where("user_id", "=", userId)
+          .where((eb) =>
+            eb.or([
+              eb("app_context", "=", appContext),
+              eb("app_context", "is", null),
+            ]),
+          )
           .orderBy("created_at", "desc")
           .limit(limit)
           .offset(offset)
@@ -70,6 +93,7 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
           return {
             id: String(row.id),
             user_id: String(row.user_id),
+            app_context: row.app_context ?? null,
             title: row.title ?? "",
             message: row.message ?? "",
             type: row.type ?? dataType ?? "INFO",
@@ -97,7 +121,42 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
   );
 
   // --------------------------------------------------------
-  // 2. PATCH /mark-all-read : Mark All Notifications as Read
+  // 2. GET /unread-count : Badge Count for Current App Context
+  // --------------------------------------------------------
+  fastify.get(
+    "/unread-count",
+    { preHandler: [verifyAuth] },
+    async (req: AuthenticatedRequest, reply: FastifyReply) => {
+      try {
+        const userId = String(req.userId!);
+        const appContext = resolveAppContext(req);
+
+        const row = await db
+          .selectFrom("notifications")
+          .select(sql<number>`count(*)::int`.as("count"))
+          .where("user_id", "=", userId)
+          .where("is_read", "=", false)
+          .where((eb) =>
+            eb.or([
+              eb("app_context", "=", appContext),
+              eb("app_context", "is", null),
+            ]),
+          )
+          .executeTakeFirst();
+
+        return reply.status(200).send({
+          unreadCount: Number(row?.count ?? 0),
+          appContext,
+        });
+      } catch (error: unknown) {
+        req.log.error(error, "Fetch unread notifications count error");
+        return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
+      }
+    },
+  );
+
+  // --------------------------------------------------------
+  // 3. PATCH /mark-all-read : Mark Current App Notifications as Read
   // (Defined before /:id/read for static route priority)
   // --------------------------------------------------------
   fastify.patch(
@@ -106,16 +165,24 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
     async (req: AuthenticatedRequest, reply: FastifyReply) => {
       try {
         const userId = String(req.userId!);
+        const appContext = resolveAppContext(req);
 
         const res = await db
           .updateTable("notifications")
           .set({ is_read: true })
           .where("user_id", "=", userId)
           .where("is_read", "=", false)
+          .where((eb) =>
+            eb.or([
+              eb("app_context", "=", appContext),
+              eb("app_context", "is", null),
+            ]),
+          )
           .executeTakeFirst();
 
         return reply.status(200).send({
           success: true,
+          appContext,
           updated: Number(res.numUpdatedRows ?? 0),
         });
       } catch (error: unknown) {
@@ -126,7 +193,7 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
   );
 
   // --------------------------------------------------------
-  // 3. PATCH /:id/read : Mark a Single Notification as Read
+  // 4. PATCH /:id/read : Mark a Single App-Scoped Notification as Read
   // --------------------------------------------------------
   fastify.patch(
     "/:id/read",
@@ -134,6 +201,7 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
     async (req: AuthenticatedRequest, reply: FastifyReply) => {
       try {
         const userId = String(req.userId!);
+        const appContext = resolveAppContext(req);
         const { id } = NotificationIdParamSchema.parse(req.params);
 
         const updated = await db
@@ -141,6 +209,12 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
           .set({ is_read: true })
           .where("id", "=", id)
           .where("user_id", "=", userId)
+          .where((eb) =>
+            eb.or([
+              eb("app_context", "=", appContext),
+              eb("app_context", "is", null),
+            ]),
+          )
           .returning(["id"])
           .executeTakeFirst();
 

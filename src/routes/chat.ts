@@ -2,7 +2,7 @@ import { FastifyInstance } from "fastify";
 import { sql } from "kysely";
 import { z } from "zod";
 import { db } from "../db/index.js";
-import type { UserRole } from "../db/types.js";
+import type { AppContext, UserRole } from "../db/types.js";
 import { generatePresignedUrl } from "../libs/minio.js";
 import { redis } from "../libs/redis.js";
 import { AuthenticatedRequest, verifyAuth } from "../middlewares/auth.js";
@@ -11,6 +11,9 @@ import { notifyUser } from "../services/notification.js";
 // ==========================================
 // 1. ZOD VALIDATION SCHEMAS & HELPERS
 // ==========================================
+const UUID_REGEX =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
 const GetMessagesSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   offset: z.coerce.number().int().min(0).default(0),
@@ -57,17 +60,58 @@ export const SendMessageSchema = z
     },
   );
 
-function getUserRole(req: AuthenticatedRequest): string {
-  const r = req as AuthenticatedRequest & {
-    userRole?: string;
-    user?: { role?: string };
-  };
-  return String(r.userRole ?? r.user?.role ?? "CUSTOMER").toUpperCase();
+function getUserActiveRole(req: AuthenticatedRequest): string {
+  return String(req.activeRole ?? req.userRole ?? "CUSTOMER").toUpperCase();
 }
 
 function isStaffRole(role: string): boolean {
   const upper = role.toUpperCase();
   return upper === "ADMINISTRATOR" || upper === "SUPPORT";
+}
+
+function hasStaffCapability(user: {
+  role?: string | null;
+  roles?: UserRole[] | null;
+}): boolean {
+  if (Array.isArray(user.roles) && user.roles.length > 0) {
+    return user.roles.some((r) => isStaffRole(r));
+  }
+  return isStaffRole(String(user.role ?? ""));
+}
+
+/**
+ * Resolves the recipient's target AppContext for dual-role chat pushes:
+ * - Staff recipient -> 'ADMINISTRATOR'
+ * - Single-role recipient -> their exact role
+ * - Dual-role recipient talking to Customer -> 'WORKER'; talking to Worker -> 'CUSTOMER'
+ * - Dual-role recipient talking to Staff -> null (deliver to whichever app is active)
+ */
+function resolveRecipientAppContext(
+  recipient: { role?: string | null; roles?: UserRole[] | null },
+  senderActiveRole: string,
+): AppContext | null {
+  if (hasStaffCapability(recipient)) return "ADMINISTRATOR";
+
+  const roles =
+    Array.isArray(recipient.roles) && recipient.roles.length > 0
+      ? recipient.roles
+      : recipient.role
+        ? [recipient.role as UserRole]
+        : [];
+
+  const hasCustomer = roles.includes("CUSTOMER");
+  const hasWorker = roles.includes("WORKER");
+
+  if (hasCustomer && !hasWorker) return "CUSTOMER";
+  if (hasWorker && !hasCustomer) return "WORKER";
+
+  if (hasCustomer && hasWorker) {
+    if (senderActiveRole === "CUSTOMER") return "WORKER";
+    if (senderActiveRole === "WORKER") return "CUSTOMER";
+    return null;
+  }
+
+  return null;
 }
 
 // ==========================================
@@ -84,7 +128,6 @@ export default async function chatRoutes(fastify: FastifyInstance) {
       try {
         const userId = String(req.userId!);
 
-        // 1. Fetch existing chat sessions, active ADMINISTRATOR users, and online set in parallel
         const [sessions, adminUsers, onlineUsersArray] = await Promise.all([
           db
             .selectFrom("chat_sessions as cs")
@@ -108,9 +151,10 @@ export default async function chatRoutes(fastify: FastifyInstance) {
               "partner.name as partnerName",
               "partner.image as partnerAvatar",
               "partner.role as partnerRole",
+              "partner.roles as partnerRoles",
             ])
             .select(() =>
-              sql<boolean>`partner.role IN ('ADMINISTRATOR', 'SUPPORT', 'administrator', 'support')`.as(
+              sql<boolean>`(partner.roles && ARRAY['ADMINISTRATOR', 'SUPPORT']::text[] OR partner.role IN ('ADMINISTRATOR', 'SUPPORT'))`.as(
                 "isAdmin",
               ),
             )
@@ -141,7 +185,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           db
             .selectFrom("users")
             .select(["id", "name", "image", "role", "created_at"])
-            .where("role", "=", "ADMINISTRATOR")
+            .where(sql<boolean>`'ADMINISTRATOR' = ANY(roles)`)
             .where("auth_status", "=", "ACTIVE")
             .where("deleted_at", "is", null)
             .where("id", "!=", userId)
@@ -153,7 +197,6 @@ export default async function chatRoutes(fastify: FastifyInstance) {
 
         const onlineUsersSet = new Set(onlineUsersArray);
 
-        // 2. Collect unique offline partner IDs for last_seen batch lookup
         const existingPartnerIds = new Set<string>();
         const allPartnerIdsToCheckLastSeen: string[] = [];
 
@@ -175,7 +218,6 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           }
         }
 
-        // 3. Batch-fetch `last_seen:<userId>` from Redis in a single pipeline
         const lastSeenMap = new Map<string, string>();
         if (allPartnerIdsToCheckLastSeen.length > 0) {
           const pipeline = redis.pipeline();
@@ -193,7 +235,6 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           }
         }
 
-        // 4. Format existing DB sessions
         const formattedSessions = sessions.map((s) => {
           const partnerId = String(
             s.user1_id === userId ? s.user2_id : s.user1_id,
@@ -205,6 +246,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
             id: String(s.id),
             partnerId,
             partnerRole: s.partnerRole ? String(s.partnerRole) : null,
+            partnerRoles: s.partnerRoles ?? [],
             status: s.status,
             updatedAt:
               s.updated_at instanceof Date
@@ -222,7 +264,6 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           };
         });
 
-        // 5. Inject virtual default entries for any ADMINISTRATOR without an existing session
         const virtualAdminSessions = adminUsers
           .filter((admin) => !existingPartnerIds.has(String(admin.id)))
           .map((admin) => {
@@ -232,6 +273,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
               id: `new_${adminId}`,
               partnerId: adminId,
               partnerRole: "ADMINISTRATOR",
+              partnerRoles: ["ADMINISTRATOR"],
               status: "OPEN",
               updatedAt:
                 admin.created_at instanceof Date
@@ -247,7 +289,6 @@ export default async function chatRoutes(fastify: FastifyInstance) {
             };
           });
 
-        // 6. Sort: Active admin chats -> virtual admin chats -> other chats by recency
         const combined = [...formattedSessions, ...virtualAdminSessions].sort(
           (a, b) => {
             if (a.isAdmin && !b.isAdmin) return -1;
@@ -273,7 +314,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
   );
 
   // --------------------------------------------------------
-  // GET /admin/contacts : Search ANY user to start a chat anytime
+  // GET /admin/contacts : Search ANY user (supports multi-role filtering)
   // --------------------------------------------------------
   fastify.get(
     "/admin/contacts",
@@ -281,7 +322,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
     async (req: AuthenticatedRequest, reply) => {
       try {
         const userId = String(req.userId!);
-        if (!isStaffRole(getUserRole(req))) {
+        if (!isStaffRole(getUserActiveRole(req))) {
           return reply.status(403).send({ error: "Forbidden" });
         }
 
@@ -291,12 +332,12 @@ export default async function chatRoutes(fastify: FastifyInstance) {
 
         let query = db
           .selectFrom("users")
-          .select(["id", "name", "mobile", "email", "image", "role"])
+          .select(["id", "name", "mobile", "email", "image", "role", "roles"])
           .where("deleted_at", "is", null)
           .where("id", "!=", userId);
 
         if (role !== "ALL") {
-          query = query.where("role", "=", role as UserRole);
+          query = query.where(sql<boolean>`${role} = ANY(roles)`);
         }
 
         if (search) {
@@ -325,6 +366,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
             email: u.email,
             avatar: u.image ?? null,
             role: u.role,
+            roles: u.roles ?? [u.role],
             isOnline: onlineSet.has(String(u.id)),
           })),
         );
@@ -343,7 +385,6 @@ export default async function chatRoutes(fastify: FastifyInstance) {
 
   // --------------------------------------------------------
   // GET /sessions/:sessionId/messages : Fetch paginated chat history
-  // Returns NEWEST-FIRST so Flutter's ListView(reverse: true) renders properly
   // --------------------------------------------------------
   fastify.get(
     "/sessions/:sessionId/messages",
@@ -354,7 +395,6 @@ export default async function chatRoutes(fastify: FastifyInstance) {
         let { sessionId } = req.params as { sessionId: string };
         const { limit, offset } = GetMessagesSchema.parse(req.query);
 
-        // Dynamic session interceptor for 'new_<UUID>' and 'new_admin'
         if (sessionId.startsWith("new_")) {
           const rawPartnerId = sessionId
             .replace(/^new_admin_?/, "")
@@ -365,7 +405,9 @@ export default async function chatRoutes(fastify: FastifyInstance) {
             const adminUser = await db
               .selectFrom("users")
               .select("id")
-              .where("role", "in", ["ADMINISTRATOR", "SUPPORT"])
+              .where(
+                sql<boolean>`roles && ARRAY['ADMINISTRATOR', 'SUPPORT']::text[]`,
+              )
               .where("auth_status", "=", "ACTIVE")
               .where("deleted_at", "is", null)
               .executeTakeFirst();
@@ -390,9 +432,10 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           } else {
             return reply.status(200).send([]);
           }
+        } else if (!UUID_REGEX.test(sessionId)) {
+          return reply.status(400).send({ error: "Некорректный ID сессии" });
         }
 
-        // 1. Verify user belongs to this session
         const session = await db
           .selectFrom("chat_sessions")
           .select(["id", "user1_id", "user2_id"])
@@ -406,7 +449,6 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           return reply.status(403).send({ error: "Access denied" });
         }
 
-        // 2. Fetch paginated messages (NEWEST FIRST)
         const messages = await db
           .selectFrom("chat_messages")
           .selectAll()
@@ -444,6 +486,9 @@ export default async function chatRoutes(fastify: FastifyInstance) {
         if (sessionId.startsWith("new_")) {
           return reply.status(200).send({ updated: 0 });
         }
+        if (!UUID_REGEX.test(sessionId)) {
+          return reply.status(400).send({ error: "Некорректный ID сессии" });
+        }
 
         const session = await db
           .selectFrom("chat_sessions")
@@ -461,21 +506,23 @@ export default async function chatRoutes(fastify: FastifyInstance) {
         const partnerId =
           session.user1_id === userId ? session.user2_id : session.user1_id;
 
+        const nowIso = new Date().toISOString();
         const res = await db
           .updateTable("chat_messages")
-          .set({ is_read: true })
+          .set({ is_read: true, read_at: sql`now()` })
           .where("chat_session_id", "=", sessionId)
           .where("sender_id", "=", partnerId)
           .where("is_read", "=", false)
           .executeTakeFirst();
 
         req.server.io
-          .to(`user_${partnerId}`)
+          ?.to(`user_${partnerId}`)
           .emit("messages_read_by_recipient", {
             chatSessionId: sessionId,
             readerId: userId,
+            readAt: nowIso,
           });
-        req.server.io.to(`user_${userId}`).emit("read_status_synced", {
+        req.server.io?.to(`user_${userId}`).emit("read_status_synced", {
           chatSessionId: sessionId,
           partnerId,
         });
@@ -504,8 +551,10 @@ export default async function chatRoutes(fastify: FastifyInstance) {
         if (partnerId === "admin") {
           const adminUser = await db
             .selectFrom("users")
-            .select(["id", "name", "image", "role"])
-            .where("role", "in", ["ADMINISTRATOR", "SUPPORT"])
+            .select(["id"])
+            .where(
+              sql<boolean>`roles && ARRAY['ADMINISTRATOR', 'SUPPORT']::text[]`,
+            )
             .where("auth_status", "=", "ACTIVE")
             .where("deleted_at", "is", null)
             .executeTakeFirst();
@@ -524,7 +573,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
 
         const partnerUser = await db
           .selectFrom("users")
-          .select(["id", "name", "image", "role"])
+          .select(["id", "name", "image", "role", "roles"])
           .where("id", "=", partnerId)
           .where("deleted_at", "is", null)
           .executeTakeFirst();
@@ -586,7 +635,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
             redis.get(`last_seen:${partnerId}`),
           ]);
 
-        const isAdmin = isStaffRole(String(partnerUser.role));
+        const isAdmin = hasStaffCapability(partnerUser);
         const lastMessagePreview = lastMsgRow
           ? lastMsgRow.text || (lastMsgRow.image_url ? "📷 Фото" : null)
           : null;
@@ -599,6 +648,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           status: session.status,
           partnerId,
           partnerRole: partnerUser.role,
+          partnerRoles: partnerUser.roles ?? [partnerUser.role],
           partnerName:
             partnerUser.name || (isAdmin ? "Администратор Klinciti" : "Клиент"),
           partnerAvatar: partnerUser.image || null,
@@ -627,7 +677,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
   );
 
   // --------------------------------------------------------
-  // POST /messages : Send a chat message, trigger Socket, FCM & Auto-Reply
+  // POST /messages : Send a chat message, trigger Socket, App-Scoped FCM & Auto-Reply
   // --------------------------------------------------------
   fastify.post(
     "/messages",
@@ -635,7 +685,8 @@ export default async function chatRoutes(fastify: FastifyInstance) {
     async (req: AuthenticatedRequest, reply) => {
       try {
         const senderId = String(req.userId!);
-        const senderIsStaff = isStaffRole(getUserRole(req));
+        const senderActiveRole = getUserActiveRole(req);
+        const senderIsStaff = isStaffRole(senderActiveRole);
 
         const parsedBody = SendMessageSchema.parse(req.body);
         const sessionId = parsedBody.sessionId;
@@ -649,12 +700,14 @@ export default async function chatRoutes(fastify: FastifyInstance) {
 
         let actualSessionId = sessionId;
         let recipientId = requestPartnerId;
+        let recipientUser: {
+          id: string;
+          role: UserRole;
+          roles: UserRole[];
+        } | null = null;
         let isToAdmin = false;
         let isNewAdminSession = false;
 
-        // ==========================================================
-        // INTERCEPT 'new_<UUID>' OR 'new_admin' DYNAMIC SESSIONS
-        // ==========================================================
         if (sessionId.startsWith("new_") || recipientId === "admin") {
           let resolvedPartnerId =
             requestPartnerId && requestPartnerId !== "admin"
@@ -664,8 +717,10 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           if (!resolvedPartnerId || resolvedPartnerId === "admin") {
             const adminUser = await db
               .selectFrom("users")
-              .select(["id", "role"])
-              .where("role", "in", ["ADMINISTRATOR", "SUPPORT"])
+              .select(["id", "role", "roles"])
+              .where(
+                sql<boolean>`roles && ARRAY['ADMINISTRATOR', 'SUPPORT']::text[]`,
+              )
               .where("auth_status", "=", "ACTIVE")
               .where("deleted_at", "is", null)
               .executeTakeFirst();
@@ -676,11 +731,12 @@ export default async function chatRoutes(fastify: FastifyInstance) {
                 .send({ error: "Нет доступных администраторов" });
             }
             resolvedPartnerId = String(adminUser.id);
+            recipientUser = adminUser;
             isToAdmin = true;
           } else {
             const targetUser = await db
               .selectFrom("users")
-              .select(["id", "role"])
+              .select(["id", "role", "roles"])
               .where("id", "=", resolvedPartnerId)
               .where("deleted_at", "is", null)
               .executeTakeFirst();
@@ -690,7 +746,8 @@ export default async function chatRoutes(fastify: FastifyInstance) {
                 .status(404)
                 .send({ error: "Получатель сообщения не найден" });
             }
-            isToAdmin = isStaffRole(String(targetUser.role));
+            recipientUser = targetUser;
+            isToAdmin = hasStaffCapability(targetUser);
           }
 
           if (resolvedPartnerId === senderId) {
@@ -723,7 +780,10 @@ export default async function chatRoutes(fastify: FastifyInstance) {
 
           actualSessionId = String(session.id);
         } else {
-          // Existing session lookup + strict membership verification
+          if (!UUID_REGEX.test(actualSessionId)) {
+            return reply.status(400).send({ error: "Некорректный ID сессии" });
+          }
+
           const session = await db
             .selectFrom("chat_sessions")
             .select(["user1_id", "user2_id"])
@@ -743,16 +803,14 @@ export default async function chatRoutes(fastify: FastifyInstance) {
 
           const partnerUser = await db
             .selectFrom("users")
-            .select("role")
+            .select(["id", "role", "roles"])
             .where("id", "=", recipientId)
             .executeTakeFirst();
 
-          isToAdmin = partnerUser
-            ? isStaffRole(String(partnerUser.role))
-            : false;
+          recipientUser = partnerUser ?? null;
+          isToAdmin = partnerUser ? hasStaffCapability(partnerUser) : false;
         }
 
-        // Save message and bump session timestamp
         const newMessage = await db
           .insertInto("chat_messages")
           .values({
@@ -771,25 +829,30 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           .where("id", "=", actualSessionId)
           .execute();
 
-        // Emit to recipient's room, sender's room, and admin_room (if to admin)
-        const ioEmitter = req.server.io
-          .to(`user_${recipientId}`)
-          .to(`user_${senderId}`);
+        if (req.server.io) {
+          const ioEmitter = req.server.io
+            .to(`user_${recipientId}`)
+            .to(`user_${senderId}`);
 
-        if (isToAdmin) {
-          ioEmitter.to("admin_room");
+          if (isToAdmin) {
+            ioEmitter.to("admin_room");
+          }
+          ioEmitter.emit("receive_message", newMessage);
         }
-        ioEmitter.emit("receive_message", newMessage);
 
-        // Dispatch FCM Push Notification
         const sender = await db
           .selectFrom("users")
           .select("name")
           .where("id", "=", senderId)
           .executeTakeFirst();
 
+        const recipientAppContext = recipientUser
+          ? resolveRecipientAppContext(recipientUser, senderActiveRole)
+          : null;
+
         notifyUser({
           userId: recipientId!,
+          appContext: recipientAppContext,
           title: `Новое сообщение от ${sender?.name || "Пользователя"}`,
           body: messageText || "📷 Фото",
           type: "CHAT_FCM",
@@ -799,9 +862,8 @@ export default async function chatRoutes(fastify: FastifyInstance) {
             url: `/chat/${actualSessionId}/${senderId}`,
           },
           saveToDb: false,
-        }).catch((err) => req.log.error(err, "FCM Dispatch Error"));
+        }).catch((err) => fastify.log.error(err, "FCM Dispatch Error"));
 
-        // Automated welcome reply only when a non-staff user starts a new chat with an admin
         if (isNewAdminSession && !senderIsStaff && recipientId) {
           setTimeout(async () => {
             try {
@@ -822,13 +884,13 @@ export default async function chatRoutes(fastify: FastifyInstance) {
                 .where("id", "=", actualSessionId)
                 .execute();
 
-              req.server.io
-                .to(`user_${senderId}`)
+              fastify.io
+                ?.to(`user_${senderId}`)
                 .to(`user_${recipientId}`)
                 .to("admin_room")
                 .emit("receive_message", autoReply);
             } catch (err) {
-              req.log.error(err, "Failed to send auto-reply");
+              fastify.log.error(err, "Failed to send auto-reply");
             }
           }, 1500);
         }
@@ -859,7 +921,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
     async (req: AuthenticatedRequest, reply) => {
       try {
         const userId = String(req.userId!);
-        const role = getUserRole(req);
+        const role = getUserActiveRole(req);
 
         const { fileName, sessionId } = PresignedUrlQuerySchema.parse(
           req.query,

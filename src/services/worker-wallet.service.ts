@@ -3,26 +3,11 @@ import { db } from "../db/index.js";
 import type { Database, WalletLedgerEntryType } from "../db/types.js";
 import { redis } from "../libs/redis.js";
 import {
-  notifyAdminsCommissionAlert,
-  notifyWorkerCommissionDue,
-} from "./notification.js";
-
-import {
   cashSettingsService,
   type PlatformCashConfig,
 } from "./cash-settings.service.js";
 
 export type { WalletLedgerEntryType };
-
-export interface GlobalCashSettings {
-  cashEnabled: boolean;
-  /** Basis points: 1500 = 15.00% */
-  defaultCommissionBps: number;
-  /** Non-positive integer in kopeks: -300000 = -3,000 RUB */
-  defaultDebtLimitKopeks: number;
-  /** Ratio between 0.1 and 0.99 (default 0.75 = 75%) */
-  warningThresholdRatio: number;
-}
 
 export interface LedgerMutationInput {
   workerId: string;
@@ -52,16 +37,6 @@ export interface WalletSnapshot {
 
 const STREAM_KEY = "system_events";
 const STREAM_MAXLEN = "10000";
-const GLOBAL_CASH_SETTINGS_KEY = "platform:cash:settings";
-
-const DEFAULT_GLOBAL_SETTINGS: GlobalCashSettings = {
-  cashEnabled: process.env.CASH_ENABLED !== "false",
-  defaultCommissionBps: Number(process.env.CASH_COMMISSION_BPS || 1500),
-  defaultDebtLimitKopeks: Number(
-    process.env.CASH_DEFAULT_DEBT_LIMIT_KOPEKS || -300_000,
-  ),
-  warningThresholdRatio: Number(process.env.CASH_WARNING_RATIO || 0.75),
-};
 
 async function publishStreamEvent(
   eventType: string,
@@ -86,39 +61,33 @@ async function publishStreamEvent(
 
 export class WorkerWalletService {
   // --------------------------------------------------------------------------
-  // GLOBAL CASH SETTINGS (REDIS-BACKED WITH ENV FALLBACKS)
+  // COMMISSION CALCULATION (UNIFIED ON cashSettingsService)
   // --------------------------------------------------------------------------
-  async getGlobalCashSettings(): Promise<GlobalCashSettings> {
-    try {
-      const raw = await redis.get(GLOBAL_CASH_SETTINGS_KEY);
-      if (!raw) return { ...DEFAULT_GLOBAL_SETTINGS };
-      return { ...DEFAULT_GLOBAL_SETTINGS, ...JSON.parse(raw) };
-    } catch {
-      return { ...DEFAULT_GLOBAL_SETTINGS };
-    }
-  }
-
-  async updateGlobalCashSettings(
-    patch: Partial<GlobalCashSettings>,
-  ): Promise<GlobalCashSettings> {
-    const current = await this.getGlobalCashSettings();
-    const next: GlobalCashSettings = { ...current, ...patch };
-    await redis.set(GLOBAL_CASH_SETTINGS_KEY, JSON.stringify(next));
-    return next;
-  }
-
-  /**
-   * Computes commission in kopeks for a cash job using the live global commission rate.
-   */
   async calculateCashCommissionKopeks(jobTotalKopeks: number): Promise<{
     commissionKopeks: number;
     commissionBps: number;
   }> {
-    const { defaultCommissionBps } = await this.getGlobalCashSettings();
-    const commissionKopeks = Math.round(
-      (jobTotalKopeks * defaultCommissionBps) / 10_000,
+    const settings = await db
+      .selectFrom("platform_finance_settings")
+      .select(["default_commission_bps"])
+      .where("id", "=", 1)
+      .executeTakeFirst();
+
+    const commissionBps = Number(
+      settings?.default_commission_bps ??
+        process.env.CASH_COMMISSION_BPS ??
+        process.env.PLATFORM_COMMISSION_BPS ??
+        1000,
     );
-    return { commissionKopeks, commissionBps: defaultCommissionBps };
+
+    const commissionKopeks = Math.round(
+      (jobTotalKopeks * commissionBps) / 10_000,
+    );
+
+    return {
+      commissionKopeks,
+      commissionBps,
+    };
   }
 
   // --------------------------------------------------------------------------
@@ -131,6 +100,26 @@ export class WorkerWalletService {
     // Never block a worker with >= 0 balance even if debtLimitKopeks is 0
     return balanceKopeks < 0 && balanceKopeks <= debtLimitKopeks;
   }
+
+  private isOverdueByDays(params: {
+    balanceKopeks: number;
+    debtSince: Date | null;
+    now: Date;
+    settings: PlatformCashConfig;
+  }): boolean {
+    if (!params.settings.autoBlockOverdueWorkers || !params.debtSince) {
+      return false;
+    }
+    const remainingDebtKopeks = Math.max(0, -params.balanceKopeks);
+    if (remainingDebtKopeks < params.settings.overdueMinDebtKopeks) {
+      return false;
+    }
+    const daysInDebt = Math.floor(
+      (params.now.getTime() - params.debtSince.getTime()) / 86_400_000,
+    );
+    return daysInDebt >= params.settings.overdueCashBlockDays;
+  }
+
   private async lockWallet(
     tx: Transaction<Database>,
     workerId: string,
@@ -165,6 +154,9 @@ export class WorkerWalletService {
     };
   }
 
+  // --------------------------------------------------------------------------
+  // ATOMIC LEDGER MUTATION
+  // --------------------------------------------------------------------------
   /**
    * Atomically appends an immutable ledger entry, updates cached balance,
    * tracks `debt_since`, and evaluates both debt-cap and overdue-days blocks.
@@ -214,26 +206,20 @@ export class WorkerWalletService {
     const now = new Date();
     const balanceBefore = wallet.balanceKopeks;
     const balanceAfter = balanceBefore + input.amountKopeks;
-    const remainingDebtKopeks = Math.max(0, -balanceAfter);
 
-    // Start the overdue clock when balance drops below 0; reset once debt is cleared
     const nextDebtSince = balanceAfter < 0 ? (wallet.debtSince ?? now) : null;
 
     const isOverDebtLimit = this.isBalanceOverLimit(
       balanceAfter,
       wallet.debtLimitKopeks,
     );
-
-    // Preserve overdue-days block until debt drops below overdueMinDebtKopeks
-    const daysInDebt = nextDebtSince
-      ? Math.floor((now.getTime() - nextDebtSince.getTime()) / 86_400_000)
-      : 0;
-    const isOverdueByDays =
-      settings.autoBlockOverdueWorkers &&
-      remainingDebtKopeks >= settings.overdueMinDebtKopeks &&
-      daysInDebt >= settings.overdueCashBlockDays;
-
-    const isDebtBlocked = isOverDebtLimit || isOverdueByDays;
+    const isOverdue = this.isOverdueByDays({
+      balanceKopeks: balanceAfter,
+      debtSince: nextDebtSince,
+      now,
+      settings,
+    });
+    const isDebtBlocked = isOverDebtLimit || isOverdue;
 
     const warningThreshold = Math.round(
       wallet.debtLimitKopeks * settings.warningThresholdRatio,
@@ -317,13 +303,9 @@ export class WorkerWalletService {
     return snapshot;
   }
 
-  // --------------------------------------------------------------------------
-  // ATOMIC LEDGER MUTATION
-  // --------------------------------------------------------------------------
-
   /**
-   * Publishes wallet transition events to Redis Streams AND dispatches
-   * deduplicated FCM + in-app notifications. Always call AFTER commit.
+   * Publishes wallet transition events to Redis Streams. Always call AFTER commit.
+   * (Notifications are dispatched by the stream consumer listening to `system_events`.)
    */
   async publishPostCommitEvents(
     snapshot: WalletSnapshot | null,
@@ -352,6 +334,7 @@ export class WorkerWalletService {
       });
     }
   }
+
   // --------------------------------------------------------------------------
   // GUARD BEFORE ASSIGNING / ACCEPTING ANY CASH JOB
   // --------------------------------------------------------------------------
@@ -360,7 +343,7 @@ export class WorkerWalletService {
     projectedCommissionKopeks = 0,
   ): Promise<{ allowed: boolean; reason?: string }> {
     const [settings, wallet] = await Promise.all([
-      this.getGlobalCashSettings(),
+      cashSettingsService.getConfig(),
       db
         .selectFrom("worker_wallets")
         .selectAll()
@@ -386,6 +369,7 @@ export class WorkerWalletService {
 
     const balance = Number(wallet.balance_kopeks);
     const limit = Number(wallet.debt_limit_kopeks);
+    const debtSince = wallet.debt_since ? new Date(wallet.debt_since) : null;
 
     if (!wallet.can_accept_cash || this.isBalanceOverLimit(balance, limit)) {
       return {
@@ -394,7 +378,21 @@ export class WorkerWalletService {
       };
     }
 
-    // Soft-guard: prevent a single large cash order from exceeding 1.5x the debt limit
+    if (
+      this.isOverdueByDays({
+        balanceKopeks: balance,
+        debtSince,
+        now: new Date(),
+        settings,
+      })
+    ) {
+      return {
+        allowed: false,
+        reason:
+          "Истек срок погашения комиссии по прошлым заказам. Погасите задолженность для приема наличных.",
+      };
+    }
+
     if (
       projectedCommissionKopeks > 0 &&
       limit < 0 &&
@@ -445,21 +443,18 @@ export class WorkerWalletService {
           ? now
           : wallet.debtSince;
 
-      const remainingDebtKopeks = Math.max(0, -wallet.balanceKopeks);
       const isOverDebtLimit = this.isBalanceOverLimit(
         wallet.balanceKopeks,
         nextLimit,
       );
+      const isOverdue = this.isOverdueByDays({
+        balanceKopeks: wallet.balanceKopeks,
+        debtSince: nextDebtSince,
+        now,
+        settings,
+      });
 
-      const daysInDebt = nextDebtSince
-        ? Math.floor((now.getTime() - nextDebtSince.getTime()) / 86_400_000)
-        : 0;
-      const isOverdueByDays =
-        settings.autoBlockOverdueWorkers &&
-        remainingDebtKopeks >= settings.overdueMinDebtKopeks &&
-        daysInDebt >= settings.overdueCashBlockDays;
-
-      const isDebtBlocked = isOverDebtLimit || isOverdueByDays;
+      const isDebtBlocked = isOverDebtLimit || isOverdue;
       const nextCanAcceptCash = !nextBan && !isDebtBlocked;
       const nextDebtBlockedAt = isDebtBlocked
         ? (wallet.debtBlockedAt ?? now)
