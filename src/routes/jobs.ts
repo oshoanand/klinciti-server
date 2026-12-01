@@ -296,6 +296,50 @@ function isPaidStatus(status: PaymentStatus | null | undefined): boolean {
   return status != null && PAID_STATUSES.includes(status);
 }
 
+// --------------------------------------------------------
+// SHARED HELPER: VALIDATE ASSIGNABLE WORKER (DUAL-ROLE SAFE)
+// --------------------------------------------------------
+async function validateAssignableWorker(
+  workerId: string,
+  customerId: string | null,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  // Anti-fraud guard: dual-role user cannot fulfill their own job
+  if (customerId && workerId === customerId) {
+    return {
+      ok: false,
+      error: "Нельзя назначить клиента исполнителем на его собственный заказ",
+    };
+  }
+
+  const worker = await db
+    .selectFrom("users as u")
+    .innerJoin("workers as w", "w.user_id", "u.id")
+    .select(["u.id", "u.auth_status", "w.moderation_status"])
+    .where("u.id", "=", workerId)
+    .where("u.deleted_at", "is", null)
+    .where(sql<boolean>`'WORKER' = ANY(u.roles)`)
+    .executeTakeFirst();
+
+  if (!worker) {
+    return {
+      ok: false,
+      error: "Указанный пользователь не является мастером",
+    };
+  }
+
+  if (
+    worker.auth_status !== "ACTIVE" ||
+    worker.moderation_status !== "APPROVED"
+  ) {
+    return {
+      ok: false,
+      error: "Исполнитель не активен или не прошел модерацию",
+    };
+  }
+
+  return { ok: true };
+}
+
 // ========================================================
 // ROUTES
 // ========================================================
@@ -2737,44 +2781,45 @@ export default async function jobRoutes(fastify: FastifyInstance) {
           });
         }
 
-        if (workerId) {
-          if (workerId === existingJob.customer_id) {
-            return reply.status(400).send({
-              error:
-                "Нельзя назначить клиента исполнителем на его собственный заказ",
-            });
-          }
+        // Resolve target worker_id:
+        // - Moving back to PENDING without a new worker clears stale worker_id
+        // - ACCEPTED / ONGOING require an assigned worker
+        const nextWorkerId: string | null | undefined =
+          workerId !== undefined
+            ? workerId || null
+            : status === "PENDING"
+              ? null
+              : undefined;
 
-          const validWorker = await db
-            .selectFrom("users as u")
-            .innerJoin("workers as w", "w.user_id", "u.id")
-            .select(["u.id", "u.auth_status", "w.moderation_status"])
-            .where("u.id", "=", workerId)
-            .where("u.deleted_at", "is", null)
-            .where(sql<boolean>`'WORKER' = ANY(u.roles)`)
-            .executeTakeFirst();
+        const effectiveWorkerId =
+          nextWorkerId !== undefined ? nextWorkerId : existingJob.worker_id;
 
-          if (!validWorker) {
-            return reply
-              .status(400)
-              .send({ error: "Указанный исполнитель не найден" });
-          }
+        if (
+          (status === "ACCEPTED" || status === "ONGOING") &&
+          !effectiveWorkerId
+        ) {
+          return reply.status(400).send({
+            error:
+              "Для перевода заказа в этот статус необходимо назначить исполнителя",
+          });
+        }
 
-          if (
-            validWorker.auth_status !== "ACTIVE" ||
-            validWorker.moderation_status !== "APPROVED"
-          ) {
-            return reply.status(400).send({
-              error: "Исполнитель не активен или не прошел модерацию",
-            });
+        if (nextWorkerId) {
+          const check = await validateAssignableWorker(
+            nextWorkerId,
+            existingJob.customer_id,
+          );
+          if (!check.ok) {
+            return reply.status(400).send({ error: check.error });
           }
         }
 
+        // Optimistic lock on existingJob.status prevents concurrent overwrite races
         const updatedJob = await db
           .updateTable("jobs")
           .set({
             status,
-            ...(workerId !== undefined && { worker_id: workerId }),
+            ...(nextWorkerId !== undefined && { worker_id: nextWorkerId }),
             ...(status === "COMPLETED" &&
               existingJob.status !== "COMPLETED" && {
                 completed_at: sql`now()`,
@@ -2782,24 +2827,32 @@ export default async function jobRoutes(fastify: FastifyInstance) {
             updated_at: sql`now()`,
           })
           .where("id", "=", jobId)
+          .where("status", "=", existingJob.status)
           .returning(["id", "customer_id", "worker_id", "budget", "status"])
           .executeTakeFirst();
 
         if (!updatedJob) {
-          return reply.status(404).send({ error: "Заказ не найден" });
+          return reply.status(409).send({
+            error:
+              "Статус заказа был изменен другим пользователем. Обновите страницу.",
+          });
         }
 
+        const workerChanged = updatedJob.worker_id !== existingJob.worker_id;
         const eventType =
-          workerId && workerId !== existingJob.worker_id
+          updatedJob.worker_id && workerChanged
             ? "WORKER_ASSIGNED_BY_ADMIN"
-            : "JOB_STATUS_CHANGED_BY_ADMIN";
+            : !updatedJob.worker_id && existingJob.worker_id
+              ? "WORKER_UNASSIGNED_BY_ADMIN"
+              : "JOB_STATUS_CHANGED_BY_ADMIN";
 
         await logAuditEvent(eventType, {
           jobId,
           adminId: req.userId,
           previousStatus: existingJob.status,
           newStatus: status,
-          workerAssigned: workerId ?? updatedJob.worker_id ?? null,
+          previousWorkerId: existingJob.worker_id ?? null,
+          workerAssigned: updatedJob.worker_id ?? null,
           timestamp: new Date().toISOString(),
         });
 
@@ -2809,9 +2862,10 @@ export default async function jobRoutes(fastify: FastifyInstance) {
         });
 
         try {
-          if (workerId && workerId !== existingJob.worker_id) {
+          // 1. Notify newly assigned worker
+          if (updatedJob.worker_id && workerChanged) {
             await notifyUser({
-              userId: workerId,
+              userId: updatedJob.worker_id,
               appContext: "WORKER",
               title: "Вам назначен новый заказ!",
               body: updatedJob.budget
@@ -2822,9 +2876,30 @@ export default async function jobRoutes(fastify: FastifyInstance) {
             });
           }
 
+          // 2. Notify previous worker if removed, replaced, or job cancelled
+          if (
+            existingJob.worker_id &&
+            (workerChanged ||
+              (status === "CANCELLED" && existingJob.status !== "CANCELLED"))
+          ) {
+            await notifyUser({
+              userId: existingJob.worker_id,
+              appContext: "WORKER",
+              title:
+                status === "CANCELLED" ? "Заказ отменен" : "Вы сняты с заказа",
+              body:
+                status === "CANCELLED"
+                  ? "Назначенный вам заказ был отменен администратором."
+                  : "Администратор переназначил или снял вас с этого заказа.",
+              type: "INFO",
+              data: { jobId: updatedJob.id, status },
+            });
+          }
+
+          // 3. Notify customer
           if (updatedJob.customer_id) {
             const customerMsg =
-              status === "ACCEPTED" && workerId
+              status === "ACCEPTED" && updatedJob.worker_id
                 ? "На ваш заказ назначен исполнитель!"
                 : status === "CANCELLED"
                   ? "Ваш заказ был отменен администратором."
@@ -2857,6 +2932,205 @@ export default async function jobRoutes(fastify: FastifyInstance) {
         }
         req.log.error(error, "Admin Update Job Status Error");
         return reply.status(500).send({ error: "Ошибка обновления статуса" });
+      }
+    });
+
+    // --------------------------------------------------------
+    // ADMIN: ASSIGN / REVOKE WORKER
+    // --------------------------------------------------------
+    adminRoutes.patch<{
+      Params: z.infer<typeof JobIdParamSchema>;
+      Body: z.infer<typeof AssignJobSchema>;
+    }>("/admin/:jobId/assign", async (req, reply) => {
+      try {
+        const { jobId } = JobIdParamSchema.parse(req.params);
+        const { workerId } = AssignJobSchema.parse(req.body);
+
+        const currentJob = await db
+          .selectFrom("jobs")
+          .select(["id", "status", "customer_id", "worker_id", "budget"])
+          .where("id", "=", jobId)
+          .executeTakeFirst();
+
+        if (!currentJob) {
+          return reply.status(404).send({ error: "Заявка не найдена" });
+        }
+
+        if (
+          currentJob.status !== "PENDING" &&
+          currentJob.status !== "ACCEPTED"
+        ) {
+          return reply.status(400).send({
+            error:
+              "Назначить или отозвать мастера можно только для заявок в статусе PENDING или ACCEPTED",
+          });
+        }
+
+        // Case A: Revoking a worker
+        if (!workerId) {
+          if (!currentJob.worker_id && currentJob.status === "PENDING") {
+            return reply.status(200).send({
+              message: "На заявку не назначен мастер",
+              data: currentJob,
+            });
+          }
+
+          const revokedJob = await db
+            .updateTable("jobs")
+            .set({
+              worker_id: null,
+              status: "PENDING",
+              updated_at: sql`now()`,
+            })
+            .where("id", "=", jobId)
+            .where("status", "=", currentJob.status)
+            .returning(["id", "customer_id", "worker_id", "budget", "status"])
+            .executeTakeFirst();
+
+          if (!revokedJob) {
+            return reply.status(409).send({
+              error:
+                "Статус заявки изменился во время операции. Обновите страницу.",
+            });
+          }
+
+          await logAuditEvent("WORKER_UNASSIGNED_BY_ADMIN", {
+            jobId,
+            adminId: req.userId,
+            previousWorkerId: currentJob.worker_id,
+            newStatus: "PENDING",
+            timestamp: new Date().toISOString(),
+          });
+
+          await invalidateJobCaches({
+            customerId: currentJob.customer_id,
+            workerIds: [currentJob.worker_id],
+          });
+
+          try {
+            if (currentJob.worker_id) {
+              await notifyUser({
+                userId: currentJob.worker_id,
+                appContext: "WORKER",
+                title: "Вы сняты с заказа",
+                body: "Администратор снял вас с назначенного заказа.",
+                type: "INFO",
+                data: { jobId: revokedJob.id, status: "PENDING" },
+              });
+            }
+          } catch (notifErr) {
+            req.log.warn(notifErr, "Notification error on worker revoke");
+          }
+
+          return reply.status(200).send({
+            message: "Мастер успешно отозван",
+            data: revokedJob,
+          });
+        }
+
+        // Idempotent guard: already assigned to this exact worker
+        if (
+          workerId === currentJob.worker_id &&
+          currentJob.status === "ACCEPTED"
+        ) {
+          return reply.status(200).send({
+            message: "Этот мастер уже назначен на заявку",
+            data: currentJob,
+          });
+        }
+
+        // Case B: Validate and assign new worker
+        const check = await validateAssignableWorker(
+          workerId,
+          currentJob.customer_id,
+        );
+        if (!check.ok) {
+          return reply.status(400).send({ error: check.error });
+        }
+
+        const job = await db
+          .updateTable("jobs")
+          .set({
+            worker_id: workerId,
+            status: "ACCEPTED",
+            updated_at: sql`now()`,
+          })
+          .where("id", "=", jobId)
+          .where("status", "=", currentJob.status)
+          .returning(["id", "customer_id", "worker_id", "budget", "status"])
+          .executeTakeFirst();
+
+        if (!job) {
+          return reply.status(409).send({
+            error:
+              "Статус заявки изменился во время назначения. Обновите страницу.",
+          });
+        }
+
+        await logAuditEvent("WORKER_ASSIGNED_BY_ADMIN", {
+          jobId,
+          adminId: req.userId,
+          previousWorkerId: currentJob.worker_id ?? null,
+          workerAssigned: workerId,
+          newStatus: "ACCEPTED",
+          timestamp: new Date().toISOString(),
+        });
+
+        await invalidateJobCaches({
+          customerId: job.customer_id,
+          workerIds: [currentJob.worker_id, workerId],
+        });
+
+        try {
+          await notifyUser({
+            userId: workerId,
+            appContext: "WORKER",
+            title: "Новый заказ",
+            body: job.budget
+              ? `Вам назначен новый заказ на сумму ${job.budget} ₽.`
+              : "Вам назначен новый заказ. Откройте приложение для просмотра деталей.",
+            type: "ALERT",
+            data: { jobId: job.id, status: "ACCEPTED" },
+          });
+
+          // Notify replaced worker if reassigning from another worker
+          if (currentJob.worker_id && currentJob.worker_id !== workerId) {
+            await notifyUser({
+              userId: currentJob.worker_id,
+              appContext: "WORKER",
+              title: "Заказ переназначен",
+              body: "Администратор передал этот заказ другому исполнителю.",
+              type: "INFO",
+              data: { jobId: job.id, status: "ACCEPTED" },
+            });
+          }
+
+          if (job.customer_id) {
+            await notifyUser({
+              userId: job.customer_id,
+              appContext: "CUSTOMER",
+              title: "Назначен исполнитель",
+              body: "На ваш заказ назначен исполнитель!",
+              type: "INFO",
+              data: { jobId: job.id, status: "ACCEPTED" },
+            });
+          }
+        } catch (notifErr) {
+          req.log.warn(notifErr, "Notification error on worker assign");
+        }
+
+        return reply.status(200).send({
+          message: "Мастер успешно назначен",
+          data: job,
+        });
+      } catch (error: unknown) {
+        if (error instanceof z.ZodError) {
+          return reply.status(400).send({
+            error: error.issues[0]?.message || "Неверные данные",
+          });
+        }
+        req.log.error(error, "Assign Job Error");
+        return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
       }
     });
 
@@ -3131,149 +3405,6 @@ export default async function jobRoutes(fastify: FastifyInstance) {
         return reply
           .status(500)
           .send({ error: "Ошибка обновления статуса оплаты" });
-      }
-    });
-
-    // --------------------------------------------------------
-    // ADMIN: ASSIGN / REVOKE WORKER
-    // --------------------------------------------------------
-    adminRoutes.patch<{
-      Params: z.infer<typeof JobIdParamSchema>;
-      Body: z.infer<typeof AssignJobSchema>;
-    }>("/admin/:jobId/assign", async (req, reply) => {
-      try {
-        const { jobId } = JobIdParamSchema.parse(req.params);
-        const { workerId } = AssignJobSchema.parse(req.body);
-
-        const currentJob = await db
-          .selectFrom("jobs")
-          .select(["status", "customer_id", "worker_id"])
-          .where("id", "=", jobId)
-          .executeTakeFirst();
-
-        if (!currentJob) {
-          return reply.status(404).send({ error: "Заявка не найдена" });
-        }
-
-        if (
-          currentJob.status !== "PENDING" &&
-          currentJob.status !== "ACCEPTED"
-        ) {
-          return reply.status(400).send({
-            error:
-              "Назначить мастера можно только для заявок в статусе PENDING или ACCEPTED",
-          });
-        }
-
-        // Case A: Revoking a worker
-        if (!workerId) {
-          await db
-            .updateTable("jobs")
-            .set({
-              worker_id: null,
-              status: "PENDING",
-              updated_at: sql`now()`,
-            })
-            .where("id", "=", jobId)
-            .execute();
-
-          await logAuditEvent("WORKER_UNASSIGNED_BY_ADMIN", {
-            jobId,
-            adminId: req.userId,
-            previousWorkerId: currentJob.worker_id,
-            newStatus: "PENDING",
-            timestamp: new Date().toISOString(),
-          });
-
-          await invalidateJobCaches({
-            customerId: currentJob.customer_id,
-            workerIds: [currentJob.worker_id],
-          });
-
-          return reply.status(200).send({ message: "Мастер успешно отозван" });
-        }
-
-        // Anti-fraud guard: dual-role user cannot fulfill their own job
-        if (workerId === currentJob.customer_id) {
-          return reply.status(400).send({
-            error:
-              "Нельзя назначить клиента исполнителем на его собственный заказ",
-          });
-        }
-
-        // Case B: Assigning a new worker (supports dual-role users via users.roles)
-        const worker = await db
-          .selectFrom("users as u")
-          .innerJoin("workers as w", "w.user_id", "u.id")
-          .select(["u.id", "u.auth_status", "w.moderation_status"])
-          .where("u.id", "=", workerId)
-          .where("u.deleted_at", "is", null)
-          .where(sql<boolean>`'WORKER' = ANY(u.roles)`)
-          .executeTakeFirst();
-
-        if (!worker) {
-          return reply
-            .status(400)
-            .send({ error: "Указанный пользователь не является мастером" });
-        }
-
-        if (
-          worker.auth_status !== "ACTIVE" ||
-          worker.moderation_status !== "APPROVED"
-        ) {
-          return reply.status(400).send({
-            error: "Исполнитель не активен или не прошел модерацию",
-          });
-        }
-
-        const job = await db
-          .updateTable("jobs")
-          .set({
-            worker_id: workerId,
-            status: "ACCEPTED",
-            updated_at: sql`now()`,
-          })
-          .where("id", "=", jobId)
-          .returning(["id", "customer_id", "budget"])
-          .executeTakeFirst();
-
-        if (!job) {
-          return reply
-            .status(500)
-            .send({ error: "Ошибка при обновлении заявки" });
-        }
-
-        await logAuditEvent("WORKER_ASSIGNED_BY_ADMIN", {
-          jobId,
-          adminId: req.userId,
-          workerAssigned: workerId,
-          newStatus: "ACCEPTED",
-          timestamp: new Date().toISOString(),
-        });
-
-        await invalidateJobCaches({
-          customerId: job.customer_id,
-          workerIds: [currentJob.worker_id, workerId],
-        });
-
-        await notifyUser({
-          userId: workerId,
-          appContext: "WORKER",
-          title: "Новый заказ",
-          body: `Вам назначен новый заказ на сумму ${job.budget ?? 0} руб.`,
-          type: "ALERT",
-          data: { jobId: job.id },
-        });
-
-        return reply.status(200).send({
-          message: "Мастер успешно назначен",
-        });
-      } catch (error: unknown) {
-        if (error instanceof z.ZodError) {
-          return reply.status(400).send({ error: error.issues[0]?.message });
-        }
-        req.log.error(error, "Assign Job Error");
-        return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
       }
     });
 
