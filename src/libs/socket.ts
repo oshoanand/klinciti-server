@@ -66,8 +66,13 @@ function getErrorMessage(error: unknown): string {
 }
 
 function isStaffRole(role: string | undefined): boolean {
-  const upper = (role ?? "").toUpperCase();
-  return upper === "ADMINISTRATOR" || upper === "SUPPORT";
+  const upper = (role ?? "").trim().toUpperCase();
+  return (
+    upper === "ADMINISTRATOR" ||
+    upper === "SUPER_ADMIN" ||
+    upper === "ADMIN" ||
+    upper === "SUPPORT"
+  );
 }
 
 function normalizeAppContext(raw: unknown): AppContext | null {
@@ -75,12 +80,59 @@ function normalizeAppContext(raw: unknown): AppContext | null {
   const upper = raw.trim().toUpperCase();
   if (upper === "WORKER") return "WORKER";
   if (upper === "CUSTOMER") return "CUSTOMER";
-  if (upper === "ADMINISTRATOR" || upper === "SUPPORT") return "ADMINISTRATOR";
+  if (
+    upper === "ADMINISTRATOR" ||
+    upper === "ADMIN" ||
+    upper === "SUPER_ADMIN" ||
+    upper === "SUPPORT"
+  ) {
+    return "ADMINISTRATOR";
+  }
   return null;
 }
 
 export function getUserAppRoom(userId: string, appContext: AppContext): string {
   return `user_${userId}_${appContext}`;
+}
+
+/**
+ * Emits presence changes only to the user's actual chat partners + `admin_room`
+ * instead of broadcasting globally to every socket on the server.
+ */
+async function emitScopedPresence(
+  activeIo: Server,
+  userId: string,
+  isOnline: boolean,
+  lastSeen: string | null,
+): Promise<void> {
+  const payload = { userId, isOnline, lastSeen };
+
+  try {
+    const sessions = await db
+      .selectFrom("chat_sessions")
+      .select(["user1_id", "user2_id"])
+      .where((eb) =>
+        eb.or([eb("user1_id", "=", userId), eb("user2_id", "=", userId)]),
+      )
+      .limit(200)
+      .execute();
+
+    const targetRooms = new Set<string>(["admin_room"]);
+    for (const s of sessions) {
+      const partnerId = s.user1_id === userId ? s.user2_id : s.user1_id;
+      if (partnerId && partnerId !== userId) {
+        targetRooms.add(`user_${partnerId}`);
+      }
+    }
+
+    activeIo.to(Array.from(targetRooms)).emit("user_status_changed", payload);
+  } catch (err: unknown) {
+    console.warn(
+      "⚠️ Scoped presence lookup failed, notifying admin_room only:",
+      getErrorMessage(err),
+    );
+    activeIo.to("admin_room").emit("user_status_changed", payload);
+  }
 }
 
 export const initializeSocket = (fastify: FastifyInstance): Server => {
@@ -98,7 +150,7 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
       methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
       credentials: true,
     },
-    pingTimeout: 60000,
+    pingTimeout: 20000,
     pingInterval: 25000,
     adapter: createAdapter(pubsub, subscriber),
   });
@@ -169,7 +221,7 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
     const personalRoom = `user_${userId}`;
     const appScopedRoom = getUserAppRoom(userId, appContext);
 
-    // Join both global personal room (chat/presence) and app-scoped room (notifications)
+    // Join both personal room (chat/presence) and app-scoped room (notifications)
     await socket.join([personalRoom, appScopedRoom]);
 
     if (isStaffRole(socket.role)) {
@@ -178,14 +230,12 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
 
     // --- PRESENCE: ONLINE ---
     try {
-      await redis.sadd("online_users", userId);
+      const wasAdded = await redis.sadd("online_users", userId);
       await redis.del(`last_seen:${userId}`);
 
-      activeIo.emit("user_status_changed", {
-        userId,
-        isOnline: true,
-        lastSeen: null,
-      });
+      if (wasAdded === 1) {
+        await emitScopedPresence(activeIo, userId, true, null);
+      }
 
       if (isStaffRole(socket.role)) {
         const onlineUsers = await redis.smembers("online_users");
@@ -202,22 +252,21 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
     socket.on("check_presence", async (data: unknown) => {
       try {
         const parsed = parseSocketPayload<PresenceCheckPayload>(data);
-        const requestedUserId = parsed.userId?.toString();
+        const requestedUserId = parsed.userId?.toString().trim();
         if (!requestedUserId) return;
 
-        let targetUserId = requestedUserId;
-
+        // For `"admin"`, report online if ANY active admin/support agent is connected
         if (requestedUserId === "admin") {
-          const staffRoles = ["ADMINISTRATOR", "SUPPORT"];
-          const adminUser = await db
+          const staffRoles = ["ADMINISTRATOR", "SUPER_ADMIN", "SUPPORT"];
+          const staffRows = await db
             .selectFrom("users")
             .select("id")
             .where(sql<boolean>`users.roles && ${staffRoles}::text[]`)
             .where("auth_status", "=", "ACTIVE")
             .where("deleted_at", "is", null)
-            .executeTakeFirst();
+            .execute();
 
-          if (!adminUser) {
+          if (staffRows.length === 0) {
             socket.emit("user_presence", {
               userId: "admin",
               isOnline: false,
@@ -225,12 +274,44 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
             });
             return;
           }
-          targetUserId = String(adminUser.id);
+
+          const pipeline = redis.pipeline();
+          for (const staff of staffRows) {
+            pipeline.sismember("online_users", String(staff.id));
+          }
+          const checks = await pipeline.exec();
+          const anyOnline =
+            checks?.some(([err, val]) => !err && val === 1) ?? false;
+
+          let latestLastSeen: string | null = null;
+          if (!anyOnline) {
+            const seenPipeline = redis.pipeline();
+            for (const staff of staffRows) {
+              seenPipeline.get(`last_seen:${staff.id}`);
+            }
+            const seenResults = await seenPipeline.exec();
+            for (const [err, val] of seenResults ?? []) {
+              if (!err && typeof val === "string") {
+                if (!latestLastSeen || val > latestLastSeen) {
+                  latestLastSeen = val;
+                }
+              }
+            }
+          }
+
+          socket.emit("user_presence", {
+            userId: "admin",
+            isOnline: anyOnline,
+            lastSeen: anyOnline ? null : latestLastSeen,
+          });
+          return;
         }
 
-        const isOnline = await redis.sismember("online_users", targetUserId);
+        const isOnline = await redis.sismember("online_users", requestedUserId);
         const lastSeen =
-          isOnline === 1 ? null : await redis.get(`last_seen:${targetUserId}`);
+          isOnline === 1
+            ? null
+            : await redis.get(`last_seen:${requestedUserId}`);
 
         socket.emit("user_presence", {
           userId: requestedUserId,
@@ -249,8 +330,8 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
     socket.on("mark_messages_read", async (data: unknown) => {
       try {
         const parsed = parseSocketPayload<MarkReadPayload>(data);
-        const senderId = parsed.senderId?.toString();
-        const chatSessionId = parsed.chatSessionId?.toString();
+        const senderId = parsed.senderId?.toString().trim();
+        const chatSessionId = parsed.chatSessionId?.toString().trim();
 
         if (!senderId || !chatSessionId || chatSessionId.startsWith("new_")) {
           return;
@@ -312,11 +393,10 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
     socket.on("typing", (data: unknown) => {
       try {
         const parsed = parseSocketPayload<TypingPayload>(data);
-        if (parsed.receiverId) {
+        const receiverId = parsed.receiverId?.toString().trim();
+        if (receiverId && receiverId !== userId) {
           const targetRoom =
-            parsed.receiverId === "admin"
-              ? "admin_room"
-              : `user_${parsed.receiverId}`;
+            receiverId === "admin" ? "admin_room" : `user_${receiverId}`;
           activeIo.to(targetRoom).emit("user_typing", { userId });
         }
       } catch {
@@ -327,11 +407,10 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
     socket.on("stop_typing", (data: unknown) => {
       try {
         const parsed = parseSocketPayload<TypingPayload>(data);
-        if (parsed.receiverId) {
+        const receiverId = parsed.receiverId?.toString().trim();
+        if (receiverId && receiverId !== userId) {
           const targetRoom =
-            parsed.receiverId === "admin"
-              ? "admin_room"
-              : `user_${parsed.receiverId}`;
+            receiverId === "admin" ? "admin_room" : `user_${receiverId}`;
           activeIo.to(targetRoom).emit("user_stopped_typing", { userId });
         }
       } catch {
@@ -349,11 +428,7 @@ export const initializeSocket = (fastify: FastifyInstance): Server => {
         await redis.srem("online_users", userId);
         await redis.set(`last_seen:${userId}`, lastSeenTime, "EX", 604800);
 
-        activeIo.emit("user_status_changed", {
-          userId,
-          isOnline: false,
-          lastSeen: lastSeenTime,
-        });
+        await emitScopedPresence(activeIo, userId, false, lastSeenTime);
       } catch (error: unknown) {
         console.error("❌ Redis Error on disconnect:", getErrorMessage(error));
       }
@@ -379,7 +454,7 @@ export const sendSystemNotification = (
   type: string,
   message: string,
   data: Record<string, unknown> = {},
-  appContext?: AppContext | null,
+  appContext?: AppContext | string | null,
 ): void => {
   const activeIo = ioInstance ?? io;
 
@@ -390,6 +465,8 @@ export const sendSystemNotification = (
     return;
   }
 
+  const normalizedContext = normalizeAppContext(appContext);
+
   const notificationId =
     typeof data.notificationId === "string"
       ? data.notificationId
@@ -398,14 +475,19 @@ export const sendSystemNotification = (
         : undefined;
 
   const title = typeof data.title === "string" ? data.title : undefined;
-  const targetRoom = appContext
-    ? getUserAppRoom(userId, appContext)
+  const subType = typeof data.subType === "string" ? data.subType : undefined;
+  const urgency = typeof data.urgency === "string" ? data.urgency : "URGENT";
+
+  const targetRoom = normalizedContext
+    ? getUserAppRoom(userId, normalizedContext)
     : `user_${userId}`;
 
   activeIo.to(targetRoom).emit("notification", {
     ...(notificationId ? { id: notificationId, notificationId } : {}),
     ...(title ? { title } : {}),
-    ...(appContext ? { appContext } : {}),
+    ...(subType ? { subType } : {}),
+    ...(normalizedContext ? { appContext: normalizedContext } : {}),
+    urgency,
     type,
     message,
     body: message,

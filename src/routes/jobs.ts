@@ -16,6 +16,11 @@ import { generatePresignedUrl } from "../libs/minio.js";
 import { logAuditEvent } from "../services/audit.js";
 import { workerWalletService } from "../services/worker-wallet.service.js";
 import { requireCompletedOAuth } from "../middlewares/require-completed-oauth.js";
+import {
+  cashSettingsService,
+  type PlatformCashConfig,
+} from "../services/cash-settings.service.js";
+import { sendPaidJobReviewPrompts } from "../services/review.service.js";
 
 class HttpError extends Error {
   constructor(
@@ -704,7 +709,6 @@ export default async function jobRoutes(fastify: FastifyInstance) {
         return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
       }
     });
-
     // --------------------------------------------------------------------------
     // Select CASH payment after worker completes the job
     // --------------------------------------------------------------------------
@@ -717,6 +721,14 @@ export default async function jobRoutes(fastify: FastifyInstance) {
         try {
           const userId = String(req.userId!);
           const { jobId } = JobIdParamSchema.parse(req.params);
+          const cashConfig = await cashSettingsService.getConfig();
+
+          if (!cashConfig.cashEnabled) {
+            return reply.status(403).send({
+              error: "Оплата наличными временно отключена администратором.",
+              code: "CASH_UNAVAILABLE",
+            });
+          }
 
           const result = await db.transaction().execute(async (tx) => {
             const job = await tx
@@ -750,34 +762,41 @@ export default async function jobRoutes(fastify: FastifyInstance) {
               throw new HttpError(400, "Заказ уже оплачен");
             }
 
+            if (job.payment_status === "DISPUTED") {
+              throw new HttpError(
+                409,
+                "По этому заказу открыт спор по оплате. Дождитесь решения администратора.",
+              );
+            }
+
             const totalKopeks =
               Number(job.total_amount_kopeks) > 0
                 ? Number(job.total_amount_kopeks)
-                : Math.round(job.budget * 100);
+                : Math.round(Number(job.budget) * 100);
 
-            if (totalKopeks <= 0) {
+            if (!Number.isFinite(totalKopeks) || totalKopeks <= 0) {
               throw new HttpError(400, "Сумма заказа не указана");
             }
 
-            if (totalKopeks > MAX_CASH_ORDER_KOPEKS) {
+            if (totalKopeks > cashConfig.maxCashOrderKopeks) {
+              const maxCashRub = Math.round(
+                cashConfig.maxCashOrderKopeks / 100,
+              );
               throw new HttpError(
                 400,
-                "Оплата наличными доступна только для заказов до 10 000 ₽. Оплатите картой.",
+                `Оплата наличными доступна только для заказов до ${maxCashRub} ₽. Оплатите картой.`,
                 "CASH_UNAVAILABLE",
               );
             }
 
-            let commissionKopeks = Number(job.platform_commission_kopeks);
-            if (commissionKopeks <= 0) {
-              const settings = await tx
-                .selectFrom("platform_finance_settings")
-                .select(["default_commission_bps"])
-                .where("id", "=", 1)
-                .executeTakeFirst();
-
-              const bps = settings?.default_commission_bps ?? 1000;
-              commissionKopeks = Math.round((totalKopeks * bps) / 10_000);
-            }
+            const storedCommission = Number(job.platform_commission_kopeks);
+            const commissionKopeks =
+              storedCommission > 0
+                ? storedCommission
+                : workerWalletService.computeCashCommissionKopeksSync(
+                    totalKopeks,
+                    cashConfig,
+                  ).commissionKopeks;
 
             if (job.worker_id) {
               const cashCheck =
@@ -830,7 +849,7 @@ export default async function jobRoutes(fastify: FastifyInstance) {
               dedupeKey: `worker_cash_selected:${result.jobId}`,
               data: {
                 jobId: result.jobId,
-                url: `/jobs/${result.jobId}`,
+                url: `/jobs/detail/${result.jobId}`,
                 subType: "WORKER_CASH_COLLECTION_REQUIRED",
               },
             });
@@ -1057,12 +1076,13 @@ export default async function jobRoutes(fastify: FastifyInstance) {
               job.payment_status === "CASH_CONFIRMED";
 
             if (!alreadyConfirmed) {
+              const now = new Date();
               await tx
                 .updateTable("jobs")
                 .set({
                   payment_status: "CASH_CONFIRMED",
-                  customer_cash_confirmed_at: new Date(),
-                  updated_at: new Date(),
+                  customer_cash_confirmed_at: now,
+                  updated_at: now,
                 })
                 .where("id", "=", jobId)
                 .execute();
@@ -1075,6 +1095,14 @@ export default async function jobRoutes(fastify: FastifyInstance) {
               workerId: job.worker_id,
               reason: null,
             };
+          }
+
+          // Dispute branch guards
+          if (job.payment_status === "CASH_CONFIRMED") {
+            throw new HttpError(400, "Оплата наличными уже подтверждена");
+          }
+          if (job.payment_status === "DISPUTED" || job.status === "DISPUTED") {
+            throw new HttpError(409, "Спор по этому заказу уже открыт");
           }
 
           const reason = disputeReason?.trim() || "Спор по оплате наличными";
@@ -1120,6 +1148,7 @@ export default async function jobRoutes(fastify: FastifyInstance) {
                 title: "Оплата наличными подтверждена",
                 body: `Клиент подтвердил передачу наличных по заказу #${jobId.slice(0, 8)}.`,
                 type: "INFO",
+                dedupeKey: `worker_cash_confirmed:${jobId}`,
                 data: {
                   jobId,
                   type: "JOB",
@@ -1128,9 +1157,42 @@ export default async function jobRoutes(fastify: FastifyInstance) {
                 },
               });
             }
+
+            // Unlock optional two-sided review prompts for both Customer & Worker
+            if (outcome.customerId && outcome.workerId) {
+              void (async () => {
+                try {
+                  const users = await db
+                    .selectFrom("users")
+                    .select(["id", "name"])
+                    .where("id", "in", [outcome.customerId!, outcome.workerId!])
+                    .execute();
+
+                  const nameMap = new Map(users.map((u) => [u.id, u.name]));
+
+                  await sendPaidJobReviewPrompts({
+                    jobId,
+                    customerId: outcome.customerId,
+                    workerId: outcome.workerId,
+                    customerName: nameMap.get(outcome.customerId!) ?? null,
+                    workerName: nameMap.get(outcome.workerId!) ?? null,
+                  });
+                } catch (promptErr: unknown) {
+                  req.log.warn(
+                    promptErr,
+                    "Failed to dispatch cash-paid review prompts",
+                  );
+                }
+              })();
+            }
           }
 
-          return reply.status(200).send({ status: "CASH_CONFIRMED" });
+          return reply.status(200).send({
+            status: "CASH_CONFIRMED",
+            paymentStatus: "CASH_CONFIRMED",
+            message:
+              "Оплата наличными подтверждена! Теперь вы можете оставить отзыв.",
+          });
         }
 
         await logAuditEvent("CUSTOMER_OPENED_CASH_DISPUTE", {
@@ -1150,6 +1212,7 @@ export default async function jobRoutes(fastify: FastifyInstance) {
                   title: "Спор по оплате наличными",
                   body: `Клиент открыл спор по заказу #${jobId.slice(0, 8)}: ${outcome.reason}`,
                   type: "ALERT",
+                  dedupeKey: `worker_cash_dispute:${jobId}`,
                   data: {
                     jobId,
                     type: "JOB",
@@ -1159,22 +1222,12 @@ export default async function jobRoutes(fastify: FastifyInstance) {
                 }),
               ]
             : []),
-          notifyAdmins({
-            title: "Спор по оплате наличными",
-            body: `Клиент открыл спор по заказу #${jobId.slice(0, 8)}. Причина: ${outcome.reason}`,
-            type: "ALERT",
-            data: {
-              jobId,
-              customerId: userId,
-              workerId: outcome.workerId,
-              subType: "ADMIN_CASH_DISPUTE",
-              url: "/admin/cash-monitor",
-            },
-          }),
+          // Single admin notification path via commissionNotificationConsumer
           publishEvent(
             "ADMIN_CASH_DISPUTE",
             {
               jobId,
+              customerId: userId,
               userId,
               workerId: outcome.workerId,
               reason: outcome.reason,
@@ -1183,7 +1236,12 @@ export default async function jobRoutes(fastify: FastifyInstance) {
           ),
         ]);
 
-        return reply.status(200).send({ status: "DISPUTED" });
+        return reply.status(200).send({
+          status: "DISPUTED",
+          paymentStatus: "DISPUTED",
+          message:
+            "Спор по оплате наличными открыт. Администратор свяжется с вами.",
+        });
       } catch (error: unknown) {
         if (error instanceof HttpError) {
           return reply.status(error.statusCode).send({
@@ -2186,6 +2244,9 @@ export default async function jobRoutes(fastify: FastifyInstance) {
         const workerId = String(req.userId!);
         const { jobId } = JobIdParamSchema.parse(req.params);
 
+        // Pre-fetch settings outside DB transaction to avoid nested pool queries
+        const cashConfig = await cashSettingsService.getConfig();
+
         const outcome = await db.transaction().execute(async (tx) => {
           const job = await tx
             .selectFrom("jobs")
@@ -2229,50 +2290,51 @@ export default async function jobRoutes(fastify: FastifyInstance) {
           }
 
           let totalKopeks = Number(job.total_amount_kopeks);
-          let commissionKopeks = Number(job.platform_commission_kopeks);
-
-          if (totalKopeks <= 0 && job.budget > 0) {
-            totalKopeks = Math.round(job.budget * 100);
+          if (totalKopeks <= 0 && Number(job.budget) > 0) {
+            totalKopeks = Math.round(Number(job.budget) * 100);
           }
 
-          if (commissionKopeks <= 0 && totalKopeks > 0) {
-            const settings = await tx
-              .selectFrom("platform_finance_settings")
-              .select(["default_commission_bps"])
-              .where("id", "=", 1)
-              .executeTakeFirst();
-
-            const bps = settings?.default_commission_bps ?? 1000;
-            commissionKopeks = Math.round((totalKopeks * bps) / 10_000);
-          }
+          const storedCommission = Number(job.platform_commission_kopeks);
+          const commissionKopeks =
+            storedCommission > 0
+              ? storedCommission
+              : workerWalletService.computeCashCommissionKopeksSync(
+                  totalKopeks,
+                  cashConfig,
+                ).commissionKopeks;
 
           const walletSnapshot =
             commissionKopeks > 0
-              ? await workerWalletService.applyLedgerEntryInTx(tx, {
-                  workerId,
-                  jobId: job.id,
-                  entryType: "CASH_COMMISSION_DEBIT",
-                  amountKopeks: -commissionKopeks,
-                  idempotencyKey: `cash_comm:${job.id}`,
-                  createdBy: workerId,
-                  note: `Комиссия платформы за наличный заказ #${job.id.slice(0, 8)}`,
-                  metadata: { totalAmountKopeks: totalKopeks },
-                })
+              ? await workerWalletService.applyLedgerEntryInTx(
+                  tx,
+                  {
+                    workerId,
+                    jobId: job.id,
+                    entryType: "CASH_COMMISSION_DEBIT",
+                    amountKopeks: -commissionKopeks,
+                    idempotencyKey: `cash_comm:${job.id}`,
+                    createdBy: workerId,
+                    note: `Комиссия платформы за наличный заказ #${job.id.slice(0, 8)}`,
+                    metadata: { totalAmountKopeks: totalKopeks },
+                  },
+                  cashConfig,
+                )
               : null;
 
           const firstConfirmation = !job.worker_cash_confirmed_at;
           if (firstConfirmation) {
+            const now = new Date();
             await tx
               .updateTable("jobs")
               .set({
                 total_amount_kopeks: totalKopeks,
                 platform_commission_kopeks: commissionKopeks,
-                worker_cash_confirmed_at: new Date(),
+                worker_cash_confirmed_at: now,
                 payment_status:
                   job.payment_status === "CASH_CONFIRMED"
                     ? "CASH_CONFIRMED"
                     : "CASH_DUE",
-                updated_at: new Date(),
+                updated_at: now,
               })
               .where("id", "=", job.id)
               .execute();

@@ -11,9 +11,12 @@ import {
 } from "firebase-admin/app";
 import {
   getMessaging,
+  type AndroidConfig,
+  type ApnsConfig,
   type BatchResponse,
   type Message,
   type Messaging,
+  type WebpushConfig,
 } from "firebase-admin/messaging";
 import { getAuth, type Auth } from "firebase-admin/auth";
 
@@ -33,7 +36,7 @@ function getErrorMessage(error: unknown): string {
 }
 
 function parseAndNormalizeServiceAccount(rawJson: string): ServiceAccount {
-  const parsed = JSON.parse(rawJson) as RawServiceAccount;
+  const parsed = JSON.parse(rawJson.trim()) as RawServiceAccount;
 
   const projectId = parsed.projectId ?? parsed.project_id;
   const clientEmail = parsed.clientEmail ?? parsed.client_email;
@@ -76,7 +79,7 @@ function createFirebaseApp(): App {
       return initialized;
     }
 
-    if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim()) {
       const serviceAccount = parseAndNormalizeServiceAccount(
         process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
       );
@@ -121,6 +124,7 @@ export const firebaseAuth: Auth = getAuth(app);
 // 2. PUSH NOTIFICATION HELPER
 // ============================================================================
 export type PushTargetType = "token" | "topic";
+export type PushUrgency = "URGENT" | "NORMAL";
 
 export interface SendPushOptions {
   type: PushTargetType;
@@ -129,10 +133,23 @@ export interface SendPushOptions {
   target: string | string[];
   data?: Record<string, unknown>;
   channelId?: string;
+  urgency?: PushUrgency;
+  /** Deduplication tag matching Android local notification `tag` and APNs collapse ID */
+  tag?: string;
+  /** Optional Android drawable name (e.g. "ic_stat_klinciti"). Omit to use each app's manifest default. */
+  icon?: string;
+  /** Optional #RRGGBB accent color override. Omit to use each app's manifest default_notification_color. */
+  color?: string;
 }
 
 const MULTICAST_CHUNK_SIZE = 500;
-const RESERVED_FCM_KEYS = new Set(["from", "notification", "message_type"]);
+const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+const RESERVED_FCM_KEYS = new Set([
+  "from",
+  "notification",
+  "message_type",
+  "collapse_key",
+]);
 
 function sanitizeFcmData(
   data: Record<string, unknown>,
@@ -170,6 +187,16 @@ function resolveHttpsWebLink(rawUrl?: string): string | undefined {
   return undefined;
 }
 
+function normalizeAndroidIcon(rawIcon?: string): string | undefined {
+  const clean = rawIcon?.trim().replace(/^@drawable\//, "");
+  return clean && clean.length > 0 ? clean : undefined;
+}
+
+function normalizeHexColor(rawColor?: string): string | undefined {
+  const clean = rawColor?.trim();
+  return clean && HEX_COLOR_RE.test(clean) ? clean : undefined;
+}
+
 /**
  * Dispatches a push notification to a topic, single device token, or token list
  * (automatically chunked into 500-token batches per FCM limits).
@@ -180,7 +207,11 @@ export const sendPushNotification = async ({
   body,
   target,
   data = {},
-  channelId = "klinciti_high_priority",
+  channelId,
+  urgency,
+  tag,
+  icon,
+  color,
 }: SendPushOptions): Promise<
   string | BatchResponse | BatchResponse[] | null
 > => {
@@ -188,39 +219,73 @@ export const sendPushNotification = async ({
     const stringifiedData = sanitizeFcmData(data);
     const httpsLink = resolveHttpsWebLink(stringifiedData.url);
 
+    const resolvedUrgency: PushUrgency =
+      (urgency ?? stringifiedData.urgency)?.toUpperCase() === "NORMAL" ||
+      channelId === "klinciti_general"
+        ? "NORMAL"
+        : "URGENT";
+
+    const isNormal = resolvedUrgency === "NORMAL";
+    const resolvedChannelId =
+      channelId ?? (isNormal ? "klinciti_general" : "klinciti_high_priority");
+
+    // Matches Flutter NotificationService Android `tag: id` with ID 0 for deduplication
+    const resolvedTag =
+      (tag ?? stringifiedData.notificationId ?? stringifiedData.id)?.trim() ||
+      undefined;
+
+    const resolvedIcon = normalizeAndroidIcon(icon);
+    const resolvedColor = normalizeHexColor(color);
+
+    const android: AndroidConfig = {
+      priority: isNormal ? "normal" : "high",
+      notification: {
+        channelId: resolvedChannelId,
+        sound: "default",
+        priority: isNormal ? "default" : "high",
+        ...(resolvedTag ? { tag: resolvedTag } : {}),
+        ...(resolvedIcon ? { icon: resolvedIcon } : {}),
+        ...(resolvedColor ? { color: resolvedColor } : {}),
+      },
+    };
+
+    const apnsCollapseId =
+      resolvedTag && Buffer.byteLength(resolvedTag, "utf8") <= 64
+        ? resolvedTag
+        : undefined;
+
+    const apns: ApnsConfig = {
+      headers: {
+        "apns-priority": isNormal ? "5" : "10",
+        ...(apnsCollapseId ? { "apns-collapse-id": apnsCollapseId } : {}),
+      },
+      payload: {
+        aps: {
+          sound: "default",
+          "interruption-level": isNormal ? "active" : "time-sensitive",
+        },
+      },
+    };
+
+    const webpush: WebpushConfig = {
+      headers: { Urgency: isNormal ? "normal" : "high" },
+      notification: {
+        icon: "/icons/icon-192.png",
+        requireInteraction: !isNormal,
+      },
+      ...(httpsLink ? { fcmOptions: { link: httpsLink } } : {}),
+    };
+
     const baseMessage = {
       notification: { title, body },
       data: {
         sentAt: new Date().toISOString(),
+        urgency: resolvedUrgency,
         ...stringifiedData,
       },
-      android: {
-        priority: "high" as const,
-        notification: {
-          channelId,
-          color: "#4D96FF",
-          sound: "default",
-          priority: "high" as const,
-        },
-      },
-      apns: {
-        headers: {
-          "apns-priority": "10",
-        },
-        payload: {
-          aps: {
-            sound: "default",
-          },
-        },
-      },
-      webpush: {
-        headers: { Urgency: "high" },
-        notification: {
-          icon: "/icons/icon-192.png",
-          requireInteraction: true,
-        },
-        ...(httpsLink ? { fcmOptions: { link: httpsLink } } : {}),
-      },
+      android,
+      apns,
+      webpush,
     };
 
     if (type === "topic") {

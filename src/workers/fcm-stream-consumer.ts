@@ -6,18 +6,34 @@ import { db } from "../db/index.js";
 import type { AppContext } from "../db/types.js";
 import { messaging } from "../libs/firebase.js";
 import { redis } from "../libs/redis.js";
-import { FCM_TOPICS, getUserTopic } from "../services/notification.js";
+import {
+  FCM_CHANNELS,
+  FCM_DISPATCH_STREAM,
+  FCM_TOPICS,
+  dispatchFcmJobNow,
+  getUserTopic,
+  normalizeAppContext,
+  PermanentFcmDispatchError,
+  type FcmDispatchJob,
+} from "../services/notification.js";
 
 // ============================================================================
 // 1. CONFIGURATION & TOPIC MAP
 // ============================================================================
-const STREAM_KEY = "system_events";
-const DLQ_STREAM_KEY = "system_events:dlq";
-const CONSUMER_GROUP = "klinciti_fcm_topic_group";
+const TOPIC_STREAM_KEY = "system_events";
+const TOPIC_DLQ_STREAM_KEY = "system_events:dlq";
+const TOPIC_CONSUMER_GROUP = "klinciti_fcm_topic_group";
+
+const DISPATCH_STREAM_KEY = FCM_DISPATCH_STREAM;
+const DISPATCH_DLQ_STREAM_KEY = `${FCM_DISPATCH_STREAM}:dlq`;
+const DISPATCH_CONSUMER_GROUP = "klinciti_fcm_dispatch_group";
+
 const CONSUMER_NAME = `fcm-worker-${os.hostname()}-${process.pid}`;
 
-const BLOCK_MS = 5000;
-const BATCH_SIZE = 20;
+const TOPIC_BLOCK_MS = 5000;
+const DISPATCH_BLOCK_MS = 2000; // Low-latency wakeup for push delivery
+const TOPIC_BATCH_SIZE = 20;
+const DISPATCH_BATCH_SIZE = 25;
 const CLAIM_IDLE_MS = 60_000; // Reclaim messages stuck longer than 60s
 const MAX_DELIVERY_ATTEMPTS = 5;
 
@@ -37,14 +53,11 @@ function resolveAppContext(raw: {
   appContext?: string | null;
   role?: string | null;
 }): AppContext {
-  const candidate = (raw.appContext ?? raw.role ?? "CUSTOMER")
-    .trim()
-    .toUpperCase();
-  if (candidate === "WORKER") return "WORKER";
-  if (candidate === "ADMINISTRATOR" || candidate === "SUPPORT") {
-    return "ADMINISTRATOR";
-  }
-  return "CUSTOMER";
+  return (
+    normalizeAppContext(raw.appContext) ??
+    normalizeAppContext(raw.role) ??
+    "CUSTOMER"
+  );
 }
 
 function getRoleTopic(appContext: AppContext): string {
@@ -81,6 +94,24 @@ const FcmUnregisteredPayloadSchema = z.object({
   removedAt: z.string().optional(),
 });
 
+const FcmDispatchPayloadSchema = z.object({
+  userIds: z.array(z.string().trim().min(1)).min(1),
+  appContext: z.string().nullable().optional(),
+  notificationId: z.string().trim().min(1),
+  title: z.string().min(1),
+  body: z.string(),
+  urgency: z.enum(["URGENT", "NORMAL"]).default("URGENT"),
+  channelId: z.string().trim().min(1).default(FCM_CHANNELS.URGENT),
+  ttlSeconds: z.number().int().min(0).max(2_419_200).default(3600),
+  imageUrl: z.string().nullable().optional(),
+  collapseKey: z.string().nullable().optional(),
+  data: z.record(z.string(), z.string()).default({}),
+  fallbackMobile: z.string().nullable().optional(),
+  fallbackLegacyToken: z.string().nullable().optional(),
+  fallbackLegacyRole: z.string().nullable().optional(),
+  enqueuedAt: z.number().default(() => Date.now()),
+});
+
 class PermanentFcmError extends Error {
   constructor(message: string) {
     super(message);
@@ -104,6 +135,10 @@ function parseStreamFields(fields: string[]): Record<string, string> {
 
 function getErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function isNoGroupError(err: unknown): boolean {
+  return getErrorMessage(err).includes("NOGROUP");
 }
 
 function isPermanentTokenError(
@@ -192,7 +227,7 @@ async function safeTopicOp(
 }
 
 // ============================================================================
-// 4. EVENT HANDLERS (APP-CONTEXT SCOPED)
+// 4. EVENT HANDLERS (APP-CONTEXT SCOPED & CONCURRENT)
 // ============================================================================
 async function handleFcmRegistered(rawPayload: unknown): Promise<void> {
   const data = FcmRegisteredPayloadSchema.parse(rawPayload);
@@ -200,27 +235,18 @@ async function handleFcmRegistered(rawPayload: unknown): Promise<void> {
   const activeRoleTopic = getRoleTopic(appContext);
   const appScopedUserTopic = getUserTopic(data.mobile ?? null, appContext);
 
-  // 1. Subscribe to this app's role broadcast topic
-  const roleRes = await safeTopicOp(
-    "subscribe",
-    data.token,
-    activeRoleTopic,
-    data.userId,
-  );
-  if (roleRes.deadToken) return;
-
-  // 2. Subscribe to this app's personal fallback topic (e.g. user_9991234567_worker)
+  const primaryOps: Array<Promise<{ deadToken: boolean }>> = [
+    safeTopicOp("subscribe", data.token, activeRoleTopic, data.userId),
+  ];
   if (appScopedUserTopic) {
-    const userRes = await safeTopicOp(
-      "subscribe",
-      data.token,
-      appScopedUserTopic,
-      data.userId,
+    primaryOps.push(
+      safeTopicOp("subscribe", data.token, appScopedUserTopic, data.userId),
     );
-    if (userRes.deadToken) return;
   }
 
-  // 3. Best-effort cleanup of OTHER app topics and legacy unscoped personal topic
+  const primaryResults = await Promise.all(primaryOps);
+  if (primaryResults.some((r) => r.deadToken)) return;
+
   const staleTopics = new Set<string>(
     ALL_ROLE_TOPICS.filter((t) => t !== activeRoleTopic),
   );
@@ -236,16 +262,13 @@ async function handleFcmRegistered(rawPayload: unknown): Promise<void> {
     }
   }
 
-  for (const staleTopic of staleTopics) {
-    const { deadToken } = await safeTopicOp(
-      "unsubscribe",
-      data.token,
-      staleTopic,
-      data.userId,
-      { bestEffort: true },
-    );
-    if (deadToken) return;
-  }
+  await Promise.allSettled(
+    Array.from(staleTopics).map((staleTopic) =>
+      safeTopicOp("unsubscribe", data.token, staleTopic, data.userId, {
+        bestEffort: true,
+      }),
+    ),
+  );
 }
 
 async function handleFcmUnregistered(rawPayload: unknown): Promise<void> {
@@ -261,41 +284,68 @@ async function handleFcmUnregistered(rawPayload: unknown): Promise<void> {
     if (legacyTopic) topicsToRemove.add(legacyTopic);
   }
 
-  for (const topic of topicsToRemove) {
-    const { deadToken } = await safeTopicOp(
-      "unsubscribe",
-      data.token,
-      topic,
-      data.userId,
-      { bestEffort: true },
-    );
-    if (deadToken) return;
-  }
+  await Promise.allSettled(
+    Array.from(topicsToRemove).map((topic) =>
+      safeTopicOp("unsubscribe", data.token, topic, data.userId, {
+        bestEffort: true,
+      }),
+    ),
+  );
+}
+
+async function handleFcmDispatch(rawPayload: unknown): Promise<void> {
+  const parsed = FcmDispatchPayloadSchema.parse(rawPayload);
+  const job: FcmDispatchJob = {
+    ...parsed,
+    appContext: normalizeAppContext(parsed.appContext),
+  };
+
+  await dispatchFcmJobNow(job, { throwOnTransientError: true });
 }
 
 // ============================================================================
-// 5. CONSUMER LIFECYCLE CLASS
+// 5. DUAL-STREAM CONSUMER LIFECYCLE CLASS (SELF-HEALING ON NOGROUP)
 // ============================================================================
 export class FcmStreamConsumer {
-  private streamClient: Redis | null = null;
+  private topicClient: Redis | null = null;
+  private dispatchClient: Redis | null = null;
   private isRunning = false;
-  private loopPromise: Promise<void> | null = null;
-  private lastClaimAt = 0;
+  private topicLoopPromise: Promise<void> | null = null;
+  private dispatchLoopPromise: Promise<void> | null = null;
+  private lastTopicClaimAt = 0;
+  private lastDispatchClaimAt = 0;
 
   async start(): Promise<void> {
     if (this.isRunning) return;
 
-    this.streamClient = redis.duplicate({
+    this.topicClient = redis.duplicate({
+      maxRetriesPerRequest: null,
+      enableReadyCheck: true,
+    });
+    this.dispatchClient = redis.duplicate({
       maxRetriesPerRequest: null,
       enableReadyCheck: true,
     });
 
-    await this.ensureConsumerGroup();
+    await Promise.all([
+      this.ensureConsumerGroup(
+        this.topicClient,
+        TOPIC_STREAM_KEY,
+        TOPIC_CONSUMER_GROUP,
+      ),
+      this.ensureConsumerGroup(
+        this.dispatchClient,
+        DISPATCH_STREAM_KEY,
+        DISPATCH_CONSUMER_GROUP,
+      ),
+    ]);
+
     this.isRunning = true;
-    this.loopPromise = this.runLoop();
+    this.topicLoopPromise = this.runTopicLoop();
+    this.dispatchLoopPromise = this.runDispatchLoop();
 
     console.log(
-      `🚀 FCM Stream Consumer started (${CONSUMER_GROUP} / ${CONSUMER_NAME})`,
+      `🚀 FCM Stream Consumer started (${CONSUMER_NAME}) -> [${TOPIC_STREAM_KEY}, ${DISPATCH_STREAM_KEY}]`,
     );
   }
 
@@ -303,31 +353,33 @@ export class FcmStreamConsumer {
     if (!this.isRunning) return;
     this.isRunning = false;
 
-    if (this.loopPromise) {
-      await this.loopPromise.catch(() => {});
-      this.loopPromise = null;
-    }
+    await Promise.allSettled([
+      this.topicLoopPromise ?? Promise.resolve(),
+      this.dispatchLoopPromise ?? Promise.resolve(),
+    ]);
+    this.topicLoopPromise = null;
+    this.dispatchLoopPromise = null;
 
-    if (this.streamClient) {
-      await this.streamClient.quit().catch(() => {
-        this.streamClient?.disconnect();
-      });
-      this.streamClient = null;
-    }
+    await Promise.allSettled([
+      this.topicClient?.quit().catch(() => this.topicClient?.disconnect()) ??
+        Promise.resolve(),
+      this.dispatchClient
+        ?.quit()
+        .catch(() => this.dispatchClient?.disconnect()) ?? Promise.resolve(),
+    ]);
+    this.topicClient = null;
+    this.dispatchClient = null;
 
     console.log("🛑 FCM Stream Consumer stopped gracefully");
   }
 
-  private async ensureConsumerGroup(): Promise<void> {
-    if (!this.streamClient) return;
+  private async ensureConsumerGroup(
+    client: Redis,
+    streamKey: string,
+    group: string,
+  ): Promise<void> {
     try {
-      await this.streamClient.xgroup(
-        "CREATE",
-        STREAM_KEY,
-        CONSUMER_GROUP,
-        "0",
-        "MKSTREAM",
-      );
+      await client.xgroup("CREATE", streamKey, group, "0", "MKSTREAM");
     } catch (err: unknown) {
       const msg = getErrorMessage(err);
       if (!msg.includes("BUSYGROUP")) {
@@ -336,25 +388,44 @@ export class FcmStreamConsumer {
     }
   }
 
-  private async runLoop(): Promise<void> {
-    await this.reclaimStuckPending();
+  // --------------------------------------------------------------------------
+  // LOOP A: TOPIC SUBSCRIPTION MANAGEMENT (`system_events`)
+  // --------------------------------------------------------------------------
+  private async runTopicLoop(): Promise<void> {
+    await this.reclaimStuckPending({
+      client: this.topicClient,
+      streamKey: TOPIC_STREAM_KEY,
+      group: TOPIC_CONSUMER_GROUP,
+      batchSize: TOPIC_BATCH_SIZE,
+      processor: (entry) => this.processTopicEntry(entry),
+      sequential: true,
+    });
+    this.lastTopicClaimAt = Date.now();
 
-    while (this.isRunning && this.streamClient) {
+    while (this.isRunning && this.topicClient) {
       try {
-        if (Date.now() - this.lastClaimAt >= CLAIM_IDLE_MS) {
-          await this.reclaimStuckPending();
+        if (Date.now() - this.lastTopicClaimAt >= CLAIM_IDLE_MS) {
+          await this.reclaimStuckPending({
+            client: this.topicClient,
+            streamKey: TOPIC_STREAM_KEY,
+            group: TOPIC_CONSUMER_GROUP,
+            batchSize: TOPIC_BATCH_SIZE,
+            processor: (entry) => this.processTopicEntry(entry),
+            sequential: true,
+          });
+          this.lastTopicClaimAt = Date.now();
         }
 
-        const rawResponse = await this.streamClient.xreadgroup(
+        const rawResponse = await this.topicClient.xreadgroup(
           "GROUP",
-          CONSUMER_GROUP,
+          TOPIC_CONSUMER_GROUP,
           CONSUMER_NAME,
           "COUNT",
-          BATCH_SIZE,
+          TOPIC_BATCH_SIZE,
           "BLOCK",
-          BLOCK_MS,
+          TOPIC_BLOCK_MS,
           "STREAMS",
-          STREAM_KEY,
+          TOPIC_STREAM_KEY,
           ">",
         );
 
@@ -364,13 +435,32 @@ export class FcmStreamConsumer {
         for (const [, entries] of streams) {
           for (const entry of entries) {
             if (!this.isRunning) break;
-            await this.processEntry(entry);
+            await this.processTopicEntry(entry);
           }
         }
       } catch (err: unknown) {
         if (!this.isRunning) break;
+        if (isNoGroupError(err) && this.topicClient) {
+          console.warn(
+            `⚠️ Stream/group missing (${TOPIC_STREAM_KEY} / ${TOPIC_CONSUMER_GROUP}) — recreating...`,
+          );
+          try {
+            await this.ensureConsumerGroup(
+              this.topicClient,
+              TOPIC_STREAM_KEY,
+              TOPIC_CONSUMER_GROUP,
+            );
+          } catch (recreateErr: unknown) {
+            console.error(
+              "❌ Failed to recreate FCM topic group:",
+              getErrorMessage(recreateErr),
+            );
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+          }
+          continue;
+        }
         console.error(
-          "❌ FCM Stream Consumer loop error:",
+          "❌ FCM Topic Consumer loop error:",
           getErrorMessage(err),
         );
         await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -378,28 +468,123 @@ export class FcmStreamConsumer {
     }
   }
 
-  private async reclaimStuckPending(): Promise<void> {
-    if (!this.streamClient) return;
-    this.lastClaimAt = Date.now();
+  // --------------------------------------------------------------------------
+  // LOOP B: LOW-LATENCY PUSH DELIVERY (`klinciti:fcm:dispatch`)
+  // --------------------------------------------------------------------------
+  private async runDispatchLoop(): Promise<void> {
+    await this.reclaimStuckPending({
+      client: this.dispatchClient,
+      streamKey: DISPATCH_STREAM_KEY,
+      group: DISPATCH_CONSUMER_GROUP,
+      batchSize: DISPATCH_BATCH_SIZE,
+      processor: (entry) => this.processDispatchEntry(entry),
+    });
+    this.lastDispatchClaimAt = Date.now();
+
+    while (this.isRunning && this.dispatchClient) {
+      try {
+        if (Date.now() - this.lastDispatchClaimAt >= CLAIM_IDLE_MS) {
+          await this.reclaimStuckPending({
+            client: this.dispatchClient,
+            streamKey: DISPATCH_STREAM_KEY,
+            group: DISPATCH_CONSUMER_GROUP,
+            batchSize: DISPATCH_BATCH_SIZE,
+            processor: (entry) => this.processDispatchEntry(entry),
+          });
+          this.lastDispatchClaimAt = Date.now();
+        }
+
+        const rawResponse = await this.dispatchClient.xreadgroup(
+          "GROUP",
+          DISPATCH_CONSUMER_GROUP,
+          CONSUMER_NAME,
+          "COUNT",
+          DISPATCH_BATCH_SIZE,
+          "BLOCK",
+          DISPATCH_BLOCK_MS,
+          "STREAMS",
+          DISPATCH_STREAM_KEY,
+          ">",
+        );
+
+        const streams = rawResponse as StreamReadResult | null;
+        if (!streams || streams.length === 0) continue;
+
+        for (const [, entries] of streams) {
+          if (!this.isRunning) break;
+          await Promise.allSettled(
+            entries.map((entry) => this.processDispatchEntry(entry)),
+          );
+        }
+      } catch (err: unknown) {
+        if (!this.isRunning) break;
+        if (isNoGroupError(err) && this.dispatchClient) {
+          console.warn(
+            `⚠️ Stream/group missing (${DISPATCH_STREAM_KEY} / ${DISPATCH_CONSUMER_GROUP}) — recreating...`,
+          );
+          try {
+            await this.ensureConsumerGroup(
+              this.dispatchClient,
+              DISPATCH_STREAM_KEY,
+              DISPATCH_CONSUMER_GROUP,
+            );
+          } catch (recreateErr: unknown) {
+            console.error(
+              "❌ Failed to recreate FCM dispatch group:",
+              getErrorMessage(recreateErr),
+            );
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+          }
+          continue;
+        }
+        console.error(
+          "❌ FCM Dispatch Consumer loop error:",
+          getErrorMessage(err),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // SHARED RECOVERY, DLQ & ENTRY PROCESSORS
+  // --------------------------------------------------------------------------
+  private async reclaimStuckPending(params: {
+    client: Redis | null;
+    streamKey: string;
+    group: string;
+    batchSize: number;
+    processor: (entry: StreamEntry) => Promise<void>;
+    sequential?: boolean;
+  }): Promise<void> {
+    const { client, streamKey, group, batchSize, processor } = params;
+    if (!client) return;
 
     try {
       let startId = "0-0";
       while (this.isRunning) {
-        const res = (await this.streamClient.call(
+        const res = (await client.call(
           "XAUTOCLAIM",
-          STREAM_KEY,
-          CONSUMER_GROUP,
+          streamKey,
+          group,
           CONSUMER_NAME,
           String(CLAIM_IDLE_MS),
           startId,
           "COUNT",
-          String(BATCH_SIZE),
+          String(batchSize),
         )) as [string, StreamEntry[], string[]];
 
         const [nextCursor, claimedEntries] = res;
-        for (const entry of claimedEntries) {
-          if (!this.isRunning) break;
-          await this.processEntry(entry);
+
+        if (claimedEntries.length > 0) {
+          if (params.sequential) {
+            for (const entry of claimedEntries) {
+              if (!this.isRunning) break;
+              await processor(entry);
+            }
+          } else {
+            await Promise.allSettled(claimedEntries.map((e) => processor(e)));
+          }
         }
 
         if (nextCursor === "0-0" || claimedEntries.length === 0) {
@@ -408,36 +593,77 @@ export class FcmStreamConsumer {
         startId = nextCursor;
       }
     } catch (err: unknown) {
-      console.warn("⚠️ XAUTOCLAIM skipped or failed:", getErrorMessage(err));
+      if (isNoGroupError(err)) {
+        try {
+          await this.ensureConsumerGroup(client, streamKey, group);
+        } catch (recreateErr: unknown) {
+          console.warn(
+            `⚠️ Failed to recreate group during XAUTOCLAIM (${streamKey}):`,
+            getErrorMessage(recreateErr),
+          );
+        }
+        return;
+      }
+      console.warn(
+        `⚠️ XAUTOCLAIM skipped on ${streamKey}:`,
+        getErrorMessage(err),
+      );
     }
   }
 
-  private async getDeliveryCount(entryId: string): Promise<number> {
-    if (!this.streamClient) return 1;
+  private async safeAck(
+    client: Redis,
+    streamKey: string,
+    group: string,
+    entryId: string,
+  ): Promise<void> {
     try {
-      const pending = (await this.streamClient.xpending(
-        STREAM_KEY,
-        CONSUMER_GROUP,
+      await client.xack(streamKey, group, entryId);
+    } catch (err: unknown) {
+      if (isNoGroupError(err)) {
+        await this.ensureConsumerGroup(client, streamKey, group).catch(
+          () => {},
+        );
+        return;
+      }
+      throw err;
+    }
+  }
+
+  private async getDeliveryCount(
+    client: Redis,
+    streamKey: string,
+    group: string,
+    entryId: string,
+  ): Promise<number> {
+    try {
+      const pending = (await client.xpending(
+        streamKey,
+        group,
         entryId,
         entryId,
         1,
       )) as Array<[string, string, number, number]>;
-
       return pending[0]?.[3] ?? 1;
     } catch {
       return 1;
     }
   }
 
-  private async sendToDlq(
-    entryId: string,
-    fields: Record<string, string>,
-    reason: string,
-  ): Promise<void> {
-    if (!this.streamClient) return;
+  private async sendToDlq(params: {
+    client: Redis;
+    streamKey: string;
+    dlqKey: string;
+    group: string;
+    entryId: string;
+    fields: Record<string, string>;
+    reason: string;
+  }): Promise<void> {
+    const { client, streamKey, dlqKey, group, entryId, fields, reason } =
+      params;
 
-    await this.streamClient.xadd(
-      DLQ_STREAM_KEY,
+    await client.xadd(
+      dlqKey,
       "MAXLEN",
       "~",
       "5000",
@@ -454,11 +680,16 @@ export class FcmStreamConsumer {
       new Date().toISOString(),
     );
 
-    await this.streamClient.xack(STREAM_KEY, CONSUMER_GROUP, entryId);
+    await this.safeAck(client, streamKey, group, entryId);
   }
 
-  private async processEntry([entryId, rawFields]: StreamEntry): Promise<void> {
-    if (!this.streamClient) return;
+  private async processTopicEntry([
+    entryId,
+    rawFields,
+  ]: StreamEntry): Promise<void> {
+    const client = this.topicClient;
+    if (!client) return;
+
     const fields = parseStreamFields(rawFields);
     const eventType = fields.event_type;
 
@@ -466,7 +697,12 @@ export class FcmStreamConsumer {
       eventType !== "FCM_TOKEN_REGISTERED" &&
       eventType !== "FCM_TOKEN_UNREGISTERED"
     ) {
-      await this.streamClient.xack(STREAM_KEY, CONSUMER_GROUP, entryId);
+      await this.safeAck(
+        client,
+        TOPIC_STREAM_KEY,
+        TOPIC_CONSUMER_GROUP,
+        entryId,
+      );
       return;
     }
 
@@ -474,7 +710,15 @@ export class FcmStreamConsumer {
     try {
       parsedPayload = JSON.parse(fields.payload ?? "{}");
     } catch {
-      await this.sendToDlq(entryId, fields, "Malformed JSON payload");
+      await this.sendToDlq({
+        client,
+        streamKey: TOPIC_STREAM_KEY,
+        dlqKey: TOPIC_DLQ_STREAM_KEY,
+        group: TOPIC_CONSUMER_GROUP,
+        entryId,
+        fields,
+        reason: "Malformed JSON payload",
+      });
       return;
     }
 
@@ -485,16 +729,25 @@ export class FcmStreamConsumer {
         await handleFcmUnregistered(parsedPayload);
       }
 
-      await this.streamClient.xack(STREAM_KEY, CONSUMER_GROUP, entryId);
+      await this.safeAck(
+        client,
+        TOPIC_STREAM_KEY,
+        TOPIC_CONSUMER_GROUP,
+        entryId,
+      );
     } catch (err: unknown) {
       const reason = getErrorMessage(err);
 
       if (err instanceof z.ZodError) {
-        await this.sendToDlq(
+        await this.sendToDlq({
+          client,
+          streamKey: TOPIC_STREAM_KEY,
+          dlqKey: TOPIC_DLQ_STREAM_KEY,
+          group: TOPIC_CONSUMER_GROUP,
           entryId,
           fields,
-          `Validation error: ${err.issues.map((i) => i.message).join(", ")}`,
-        );
+          reason: `Validation error: ${err.issues.map((i) => i.message).join(", ")}`,
+        });
         return;
       }
 
@@ -502,19 +755,132 @@ export class FcmStreamConsumer {
         console.error(
           `🚫 Permanent FCM config/IAM error for ${eventType} (${entryId}): ${reason}`,
         );
-        await this.sendToDlq(entryId, fields, reason);
+        await this.sendToDlq({
+          client,
+          streamKey: TOPIC_STREAM_KEY,
+          dlqKey: TOPIC_DLQ_STREAM_KEY,
+          group: TOPIC_CONSUMER_GROUP,
+          entryId,
+          fields,
+          reason,
+        });
         return;
       }
 
-      const attempts = await this.getDeliveryCount(entryId);
+      const attempts = await this.getDeliveryCount(
+        client,
+        TOPIC_STREAM_KEY,
+        TOPIC_CONSUMER_GROUP,
+        entryId,
+      );
       if (attempts >= MAX_DELIVERY_ATTEMPTS) {
         console.error(
           `☠️ Moving ${eventType} (${entryId}) to DLQ after ${attempts} attempts: ${reason}`,
         );
-        await this.sendToDlq(entryId, fields, reason);
+        await this.sendToDlq({
+          client,
+          streamKey: TOPIC_STREAM_KEY,
+          dlqKey: TOPIC_DLQ_STREAM_KEY,
+          group: TOPIC_CONSUMER_GROUP,
+          entryId,
+          fields,
+          reason,
+        });
       } else {
         console.warn(
-          `⚠️ Transient failure for ${eventType} (${entryId}, attempt ${attempts}/${MAX_DELIVERY_ATTEMPTS}): ${reason}`,
+          `⚠️ Transient topic failure for ${eventType} (${entryId}, attempt ${attempts}/${MAX_DELIVERY_ATTEMPTS}): ${reason}`,
+        );
+      }
+    }
+  }
+
+  private async processDispatchEntry([
+    entryId,
+    rawFields,
+  ]: StreamEntry): Promise<void> {
+    const client = this.dispatchClient;
+    if (!client) return;
+
+    const fields = parseStreamFields(rawFields);
+    let parsedPayload: unknown;
+
+    try {
+      parsedPayload = JSON.parse(fields.payload ?? "{}");
+    } catch {
+      await this.sendToDlq({
+        client,
+        streamKey: DISPATCH_STREAM_KEY,
+        dlqKey: DISPATCH_DLQ_STREAM_KEY,
+        group: DISPATCH_CONSUMER_GROUP,
+        entryId,
+        fields,
+        reason: "Malformed FCM dispatch JSON payload",
+      });
+      return;
+    }
+
+    try {
+      await handleFcmDispatch(parsedPayload);
+      await this.safeAck(
+        client,
+        DISPATCH_STREAM_KEY,
+        DISPATCH_CONSUMER_GROUP,
+        entryId,
+      );
+    } catch (err: unknown) {
+      const reason = getErrorMessage(err);
+
+      if (err instanceof z.ZodError) {
+        await this.sendToDlq({
+          client,
+          streamKey: DISPATCH_STREAM_KEY,
+          dlqKey: DISPATCH_DLQ_STREAM_KEY,
+          group: DISPATCH_CONSUMER_GROUP,
+          entryId,
+          fields,
+          reason: `Dispatch validation error: ${err.issues.map((i) => i.message).join(", ")}`,
+        });
+        return;
+      }
+
+      if (err instanceof PermanentFcmDispatchError) {
+        console.error(
+          `🚫 Permanent FCM dispatch error (${entryId}): ${reason}`,
+        );
+        await this.sendToDlq({
+          client,
+          streamKey: DISPATCH_STREAM_KEY,
+          dlqKey: DISPATCH_DLQ_STREAM_KEY,
+          group: DISPATCH_CONSUMER_GROUP,
+          entryId,
+          fields,
+          reason,
+        });
+        return;
+      }
+
+      const attempts = await this.getDeliveryCount(
+        client,
+        DISPATCH_STREAM_KEY,
+        DISPATCH_CONSUMER_GROUP,
+        entryId,
+      );
+      if (attempts >= MAX_DELIVERY_ATTEMPTS) {
+        console.error(
+          `☠️ Moving FCM dispatch (${entryId}) to DLQ after ${attempts} attempts: ${reason}`,
+        );
+        await this.sendToDlq({
+          client,
+          streamKey: DISPATCH_STREAM_KEY,
+          dlqKey: DISPATCH_DLQ_STREAM_KEY,
+          group: DISPATCH_CONSUMER_GROUP,
+          entryId,
+          fields,
+          reason,
+        });
+      } else {
+        console.warn(
+          `⚠️ Transient FCM dispatch failure (${entryId}, attempt ${attempts}/${MAX_DELIVERY_ATTEMPTS}): ${reason}`,
         );
       }
     }

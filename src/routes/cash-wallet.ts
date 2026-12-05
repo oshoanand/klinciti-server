@@ -8,7 +8,7 @@ import type {
   WalletLedgerEntryType,
 } from "../db/types.js";
 import { invalidateKeys, invalidatePattern, redis } from "../libs/redis.js";
-import { verifyAuth } from "../middlewares/auth.js";
+import { type AuthenticatedRequest, verifyAuth } from "../middlewares/auth.js";
 import {
   cashSettingsService,
   type PlatformCashConfig,
@@ -19,23 +19,51 @@ import {
   notifyWorkerManualCashPolicy,
   notifyWorkerSettlementReceived,
 } from "../services/notification.js";
+import { sendPaidJobReviewPrompts } from "../services/review.service.js";
 import { workerWalletService } from "../services/worker-wallet.service.js";
 
 // ============================================================================
 // 1. CONSTANTS, VALIDATION SCHEMAS & HELPERS
 // ============================================================================
 
+const STREAM_KEY = "system_events";
+const STREAM_MAXLEN = "10000";
+
+/** Match this literal to your `WalletLedgerEntryType` union in `src/db/types.ts` */
+
+const CASH_COMMISSION_ENTRY_TYPE: WalletLedgerEntryType =
+  "CASH_COMMISSION_DEBIT";
+
+const SETTLED_PAYMENT_STATUSES = new Set([
+  "PAID",
+  "CAPTURED",
+  "CASH_CONFIRMED",
+  "SUCCEEDED",
+]);
+
 class HttpError extends Error {
   constructor(
-    public readonly statusCode: number,
+    public statusCode: number,
     message: string,
+    public code?: string,
   ) {
     super(message);
   }
 }
 
-const JobIdParams = z.object({ id: z.string().uuid() });
+const JobIdParamSchema = z.object({
+  jobId: z.string().uuid("Некорректный ID заказа"),
+});
+const JobIdParams = z.object({ id: z.string().uuid("Некорректный ID заказа") });
 const WorkerIdParams = z.object({ workerId: z.string().uuid() });
+
+const DisputeCashSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(5, "Укажите причину спора (минимум 5 символов)")
+    .max(500, "Причина не должна превышать 500 символов"),
+});
 
 const UpdateCashSettingsSchema = z.object({
   cashEnabled: z.boolean().optional(),
@@ -112,8 +140,17 @@ const AdminAdjustWalletSchema = z.object({
   reference: z.string().trim().min(3).max(120),
   note: z.string().trim().min(3).max(300),
   entryType: z
-    .enum(["MANUAL_ADJUSTMENT", "DISPUTE_REVERSAL", "DEBT_SETTLEMENT"])
-    .default("MANUAL_ADJUSTMENT"),
+    .enum([
+      "ADMIN_ADJUSTMENT",
+      "MANUAL_ADJUSTMENT",
+      "DISPUTE_REVERSAL",
+      "DEBT_SETTLEMENT",
+    ])
+    .default("ADMIN_ADJUSTMENT")
+    .transform(
+      (v): WalletLedgerEntryType =>
+        v === "MANUAL_ADJUSTMENT" ? "ADMIN_ADJUSTMENT" : v,
+    ),
 });
 
 const AdminUpdatePolicySchema = z
@@ -147,8 +184,13 @@ const getSafeUserId = (req: FastifyRequest): string => {
   return String(req.userId);
 };
 
+const getEffectiveRole = (req: FastifyRequest): UserRole | undefined => {
+  const authReq = req as AuthenticatedRequest;
+  return (authReq.activeRole ?? req.userRole) as UserRole | undefined;
+};
+
 const assertRole = (req: FastifyRequest, allowed: UserRole[]): void => {
-  const role = req.userRole as UserRole | undefined;
+  const role = getEffectiveRole(req);
   if (!role || !allowed.includes(role)) {
     throw new HttpError(403, "Недостаточно прав для выполнения операции");
   }
@@ -165,6 +207,17 @@ const assertWorkerExists = async (workerId: string) => {
   if (!user) throw new HttpError(404, "Исполнитель не найден");
   return user;
 };
+const computeCashCommissionKopeks = (
+  totalKopeks: number,
+  storedCommissionKopeks: number,
+  cashConfig: PlatformCashConfig,
+): number => {
+  if (storedCommissionKopeks > 0) return storedCommissionKopeks;
+  return workerWalletService.computeCashCommissionKopeksSync(
+    totalKopeks,
+    cashConfig,
+  ).commissionKopeks;
+};
 
 const handleRouteError = (
   error: unknown,
@@ -173,16 +226,19 @@ const handleRouteError = (
   context: string,
 ) => {
   if (error instanceof HttpError) {
-    return reply.status(error.statusCode).send({ error: error.message });
+    return reply.status(error.statusCode).send({
+      error: error.message,
+      ...(error.code ? { code: error.code } : {}),
+    });
   }
   if (error instanceof z.ZodError) {
     return reply.status(400).send({
-      error: "Validation Error",
+      error: error.issues[0]?.message ?? "Ошибка валидации",
       details: error.issues.map((i) => i.message).join(", "),
     });
   }
   req.log.error(error, context);
-  return reply.status(500).send({ error: "Internal server error" });
+  return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
 };
 
 const invalidateJobCaches = async (params: {
@@ -235,8 +291,61 @@ function serializeSettingsForUi(cfg: PlatformCashConfig) {
   };
 }
 
+async function publishSystemEvent(
+  eventType: string,
+  payload: Record<string, unknown>,
+  req: FastifyRequest,
+): Promise<void> {
+  try {
+    await redis.xadd(
+      STREAM_KEY,
+      "MAXLEN",
+      "~",
+      STREAM_MAXLEN,
+      "*",
+      "event_type",
+      eventType,
+      "payload",
+      JSON.stringify(payload),
+    );
+  } catch (err: unknown) {
+    req.log.warn(err, `Failed to publish ${eventType} to ${STREAM_KEY}`);
+  }
+}
+
+async function dispatchReviewPromptsForJob(
+  params: {
+    jobId: string;
+    customerId: string | null;
+    workerId: string | null;
+  },
+  req: FastifyRequest,
+): Promise<void> {
+  if (!params.customerId || !params.workerId) return;
+
+  try {
+    const users = await db
+      .selectFrom("users")
+      .select(["id", "name"])
+      .where("id", "in", [params.customerId, params.workerId])
+      .execute();
+
+    const nameMap = new Map(users.map((u) => [u.id, u.name]));
+
+    await sendPaidJobReviewPrompts({
+      jobId: params.jobId,
+      customerId: params.customerId,
+      workerId: params.workerId,
+      customerName: nameMap.get(params.customerId) ?? null,
+      workerName: nameMap.get(params.workerId) ?? null,
+    });
+  } catch (err: unknown) {
+    req.log.warn(err, "Failed to dispatch cash-paid review prompts");
+  }
+}
+
 // ============================================================================
-// 2. FASTIFY ROUTES
+// 2. FASTIFY PLUGIN (Mounted at `/api` in server.ts)
 // ============================================================================
 
 export default async function cashWalletRoutes(
@@ -553,7 +662,6 @@ export default async function cashWalletRoutes(
         );
         const minOverdueDebt = -cfg.overdueMinDebtKopeks;
 
-        // Keep overdue-blocked workers blocked even if their ruble cap was raised
         const isOverdueExpr = cfg.autoBlockOverdueWorkers
           ? sql<boolean>`(balance_kopeks <= ${minOverdueDebt} AND debt_since IS NOT NULL AND debt_since <= ${overdueCutoff})`
           : sql<boolean>`FALSE`;
@@ -705,6 +813,7 @@ export default async function cashWalletRoutes(
           const remainingDebt = Math.max(0, -snapshot.balanceKopeks);
           await notifyUser({
             userId: workerId,
+            appContext: "WORKER",
             title: "Корректировка баланса кошелька",
             body: `${body.note}. Текущий долг по комиссии: ${(remainingDebt / 100).toFixed(0)} ₽.`,
             type: "SYSTEM",
@@ -792,7 +901,6 @@ export default async function cashWalletRoutes(
 
         await assertWorkerExists(workerId);
 
-        // 1-hour anti-spam cooldown per worker for manual reminders
         const cooldownKey = `cash_remind_cooldown:${workerId}`;
         const ttl = await redis.ttl(cooldownKey);
         if (ttl > 0) {
@@ -939,7 +1047,6 @@ export default async function cashWalletRoutes(
           }
 
           if (grantGracePeriod) {
-            // Reset overdue clock and restore cash eligibility if not manually banned or over ruble cap
             await tx
               .updateTable("worker_wallets")
               .set({
@@ -955,6 +1062,7 @@ export default async function cashWalletRoutes(
 
         await notifyUser({
           userId: workerId,
+          appContext: "WORKER",
           title: "Доступ к аккаунту восстановлен",
           body:
             note ||
@@ -978,7 +1086,7 @@ export default async function cashWalletRoutes(
   );
 
   // --------------------------------------------------------------------------
-  //  ADMIN: Resolve Cash Dispute (Confirm Paid OR Reverse Commission)
+  //  ADMIN: Resolve Cash Dispute (Confirm Paid + Unlock Reviews OR Reverse Commission)
   // --------------------------------------------------------------------------
   fastify.post(
     "/admin/jobs/:id/resolve-cash-dispute",
@@ -990,7 +1098,6 @@ export default async function cashWalletRoutes(
         const { id: jobId } = JobIdParams.parse(req.params);
         const { resolution, note } = AdminResolveDisputeSchema.parse(req.body);
 
-        // Pre-fetch config outside the DB transaction to avoid nested pool queries
         const cashConfig = await cashSettingsService.getConfig();
 
         const outcome = await db.transaction().execute(async (tx) => {
@@ -1000,8 +1107,10 @@ export default async function cashWalletRoutes(
               "id",
               "customer_id",
               "worker_id",
+              "budget",
               "payment_method",
               "payment_status",
+              "total_amount_kopeks",
               "platform_commission_kopeks",
             ])
             .where("id", "=", jobId)
@@ -1019,12 +1128,23 @@ export default async function cashWalletRoutes(
             );
           }
 
+          const totalKopeks =
+            Number(job.total_amount_kopeks) > 0
+              ? Number(job.total_amount_kopeks)
+              : Math.round(Number(job.budget) * 100);
+
+          const commissionKopeks = computeCashCommissionKopeks(
+            totalKopeks,
+            Number(job.platform_commission_kopeks),
+            cashConfig,
+          );
+
           let snapshot = null;
 
           if (
             resolution === "REVERSE_COMMISSION" &&
             job.worker_id &&
-            Number(job.platform_commission_kopeks) > 0
+            commissionKopeks > 0
           ) {
             snapshot = await workerWalletService.applyLedgerEntryInTx(
               tx,
@@ -1032,27 +1152,55 @@ export default async function cashWalletRoutes(
                 workerId: job.worker_id,
                 jobId: job.id,
                 entryType: "DISPUTE_REVERSAL",
-                amountKopeks: Number(job.platform_commission_kopeks),
+                amountKopeks: commissionKopeks,
                 idempotencyKey: `dispute_rev:${job.id}`,
                 createdBy: adminId,
                 note: `Возврат комиссии по спору #${job.id.slice(0, 8)}: ${note}`,
               },
               cashConfig,
             );
+          } else if (
+            resolution === "CONFIRM_PAID" &&
+            job.worker_id &&
+            commissionKopeks > 0
+          ) {
+            // Idempotent safeguard in case commission wasn't debited before dispute
+            snapshot = await workerWalletService.applyLedgerEntryInTx(
+              tx,
+              {
+                workerId: job.worker_id,
+                jobId: job.id,
+                entryType: CASH_COMMISSION_ENTRY_TYPE,
+                amountKopeks: -commissionKopeks,
+                idempotencyKey: `cash_comm:${job.id}`,
+                createdBy: adminId,
+                note: `Комиссия за наличный заказ #${job.id.slice(0, 8)} (спор закрыт)`,
+                metadata: { totalOrderKopeks: totalKopeks },
+              },
+              cashConfig,
+            );
           }
 
+          const now = new Date();
           await tx
             .updateTable("jobs")
             .set({
+              status: resolution === "CONFIRM_PAID" ? "COMPLETED" : "CANCELLED",
               payment_status:
                 resolution === "CONFIRM_PAID" ? "CASH_CONFIRMED" : "CANCELED",
+              ...(resolution === "CONFIRM_PAID"
+                ? { customer_cash_confirmed_at: now }
+                : {}),
               cash_dispute_reason: note,
-              updated_at: new Date(),
+              total_amount_kopeks: totalKopeks,
+              platform_commission_kopeks: commissionKopeks,
+              updated_at: now,
             })
             .where("id", "=", job.id)
             .execute();
 
           return {
+            jobId: job.id,
             customerId: job.customer_id,
             workerId: job.worker_id,
             walletSnapshot: snapshot,
@@ -1064,26 +1212,61 @@ export default async function cashWalletRoutes(
           workerId: outcome.workerId,
         });
 
-        await workerWalletService.publishPostCommitEvents(
-          outcome.walletSnapshot,
-        );
+        if (
+          outcome.walletSnapshot &&
+          !outcome.walletSnapshot.alreadyProcessed
+        ) {
+          await workerWalletService.publishPostCommitEvents(
+            outcome.walletSnapshot,
+          );
+        }
 
         if (outcome.workerId) {
           await notifyUser({
             userId: outcome.workerId,
+            appContext: "WORKER",
             title: "Спор по наличной оплате решен",
             body:
               resolution === "REVERSE_COMMISSION"
                 ? `Комиссия по заказу #${jobId.slice(0, 8)} возвращена на баланс. Комментарий: ${note}`
                 : `Оплата по заказу #${jobId.slice(0, 8)} подтверждена администратором. Комментарий: ${note}`,
             type: "SYSTEM",
-            dedupeKey: `dispute_resolved:${jobId}`,
+            dedupeKey: `dispute_resolved:worker:${jobId}`,
             data: { url: "/wallet", jobId, resolution },
-          });
+          }).catch(() => {});
+        }
+
+        if (outcome.customerId) {
+          await notifyUser({
+            userId: outcome.customerId,
+            appContext: "CUSTOMER",
+            title: "Спор по оплате наличными решен",
+            body:
+              resolution === "CONFIRM_PAID"
+                ? `Оплата по заказу #${jobId.slice(0, 8)} подтверждена. Комментарий: ${note}`
+                : `Спор по заказу #${jobId.slice(0, 8)} закрыт в вашу пользу. Комментарий: ${note}`,
+            type: "SYSTEM",
+            dedupeKey: `dispute_resolved:customer:${jobId}`,
+            data: { url: `/jobs/detail/${jobId}`, jobId, resolution },
+          }).catch(() => {});
+        }
+
+        // Unlock optional two-sided reviews when admin confirms full cash payment
+        if (resolution === "CONFIRM_PAID") {
+          void dispatchReviewPromptsForJob(
+            {
+              jobId: outcome.jobId,
+              customerId: outcome.customerId,
+              workerId: outcome.workerId,
+            },
+            req,
+          );
         }
 
         return reply.status(200).send({
           message: "Спор по наличной оплате закрыт",
+          paymentStatus:
+            resolution === "CONFIRM_PAID" ? "CASH_CONFIRMED" : "CANCELED",
           wallet: outcome.walletSnapshot,
         });
       } catch (error: unknown) {
@@ -1108,8 +1291,8 @@ export default async function cashWalletRoutes(
         const requesterId = getSafeUserId(req);
         const { workerId } = WorkerIdParams.parse(req.params);
         const { limit, offset } = LedgerQuerySchema.parse(req.query);
-        const isAdmin =
-          req.userRole === "ADMINISTRATOR" || req.userRole === "SUPPORT";
+        const role = getEffectiveRole(req);
+        const isAdmin = role === "ADMINISTRATOR" || role === "SUPPORT";
 
         if (!isAdmin && requesterId !== workerId) {
           throw new HttpError(403, "Forbidden");

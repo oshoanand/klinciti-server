@@ -5,14 +5,17 @@ import { db } from "../db/index.js";
 import type { AppContext, UserRole } from "../db/types.js";
 import { generatePresignedUrl } from "../libs/minio.js";
 import { redis } from "../libs/redis.js";
+import { getUserAppRoom } from "../libs/socket.js";
 import { AuthenticatedRequest, verifyAuth } from "../middlewares/auth.js";
-import { notifyUser } from "../services/notification.js";
+import { normalizeAppContext, notifyUser } from "../services/notification.js";
 
 // ==========================================
 // 1. ZOD VALIDATION SCHEMAS & HELPERS
 // ==========================================
 const UUID_REGEX =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+const STAFF_ROLES = ["ADMINISTRATOR", "SUPER_ADMIN", "SUPPORT"] as const;
 
 const GetMessagesSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
@@ -32,21 +35,39 @@ const AdminContactsQuerySchema = z.object({
 });
 
 const PresignedUrlQuerySchema = z.object({
-  fileName: z.string().trim().min(1, "File name is required"),
+  fileName: z.string().trim().min(1, "File name is required").max(255),
   sessionId: z.string().trim().min(1).optional(),
 });
+
+const SafeImageUrlSchema = z
+  .string()
+  .trim()
+  .max(2048, "Слишком длинная ссылка на изображение")
+  .refine(
+    (val) => {
+      try {
+        const u = new URL(val);
+        return u.protocol === "https:" || u.protocol === "http:";
+      } catch {
+        return false;
+      }
+    },
+    { message: "Неверный формат ссылки на изображение" },
+  );
 
 export const SendMessageSchema = z
   .object({
     sessionId: z.string().trim().min(1, "Требуется ID сессии"),
     partnerId: z.string().trim().optional(),
-    text: z.string().optional(),
-    content: z.string().optional(),
-    imageUrl: z
+    text: z
       .string()
-      .min(1, "Неверный формат ссылки на изображение")
-      .optional()
-      .nullable(),
+      .max(4000, "Сообщение не может превышать 4000 символов")
+      .optional(),
+    content: z
+      .string()
+      .max(4000, "Сообщение не может превышать 4000 символов")
+      .optional(),
+    imageUrl: SafeImageUrlSchema.optional().nullable(),
   })
   .refine(
     (data) =>
@@ -61,12 +82,19 @@ export const SendMessageSchema = z
   );
 
 function getUserActiveRole(req: AuthenticatedRequest): string {
-  return String(req.activeRole ?? req.userRole ?? "CUSTOMER").toUpperCase();
+  return String(req.activeRole ?? req.userRole ?? "CUSTOMER")
+    .trim()
+    .toUpperCase();
 }
 
 function isStaffRole(role: string): boolean {
-  const upper = role.toUpperCase();
-  return upper === "ADMINISTRATOR" || upper === "SUPPORT";
+  const upper = role.trim().toUpperCase();
+  return (
+    upper === "ADMINISTRATOR" ||
+    upper === "SUPER_ADMIN" ||
+    upper === "ADMIN" ||
+    upper === "SUPPORT"
+  );
 }
 
 function hasStaffCapability(user: {
@@ -77,6 +105,15 @@ function hasStaffCapability(user: {
     return user.roles.some((r) => isStaffRole(r));
   }
   return isStaffRole(String(user.role ?? ""));
+}
+
+function isPgUniqueViolation(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "23505"
+  );
 }
 
 /**
@@ -114,12 +151,93 @@ function resolveRecipientAppContext(
   return null;
 }
 
+/**
+ * O(K) pipelined presence check for only the requested user IDs (avoids O(N) SMEMBERS).
+ */
+async function getOnlineUsersSet(userIds: string[]): Promise<Set<string>> {
+  const uniqueIds = Array.from(new Set(userIds.filter(Boolean)));
+  const onlineSet = new Set<string>();
+  if (uniqueIds.length === 0) return onlineSet;
+
+  try {
+    const pipeline = redis.pipeline();
+    for (const id of uniqueIds) {
+      pipeline.sismember("online_users", id);
+    }
+    const results = await pipeline.exec();
+    if (results) {
+      uniqueIds.forEach((id, idx) => {
+        if (!results[idx]?.[0] && results[idx]?.[1] === 1) {
+          onlineSet.add(id);
+        }
+      });
+    }
+  } catch {
+    // Graceful degradation if Redis is transiently unreachable
+  }
+
+  return onlineSet;
+}
+
+/**
+ * Race-safe session finder/creator for canonical sorted `(user1_id, user2_id)` pairs.
+ */
+async function findOrCreateChatSession(
+  userA: string,
+  userB: string,
+  options: { reopenExisting?: boolean } = {},
+) {
+  const [user1_id, user2_id] = [userA, userB].sort((a, b) =>
+    a.localeCompare(b),
+  );
+
+  const existing = await db
+    .selectFrom("chat_sessions")
+    .selectAll()
+    .where("user1_id", "=", user1_id)
+    .where("user2_id", "=", user2_id)
+    .executeTakeFirst();
+
+  if (existing) {
+    if (options.reopenExisting) {
+      const reopened = await db
+        .updateTable("chat_sessions")
+        .set({ status: "OPEN", updated_at: sql`now()` })
+        .where("id", "=", existing.id)
+        .returningAll()
+        .executeTakeFirstOrThrow();
+      return { session: reopened, isNew: false };
+    }
+    return { session: existing, isNew: false };
+  }
+
+  try {
+    const created = await db
+      .insertInto("chat_sessions")
+      .values({ user1_id, user2_id, status: "OPEN" })
+      .returningAll()
+      .executeTakeFirstOrThrow();
+    return { session: created, isNew: true };
+  } catch (err: unknown) {
+    if (isPgUniqueViolation(err)) {
+      const raced = await db
+        .selectFrom("chat_sessions")
+        .selectAll()
+        .where("user1_id", "=", user1_id)
+        .where("user2_id", "=", user2_id)
+        .executeTakeFirstOrThrow();
+      return { session: raced, isNew: false };
+    }
+    throw err;
+  }
+}
+
 // ==========================================
 // 2. CHAT ROUTES
 // ==========================================
 export default async function chatRoutes(fastify: FastifyInstance) {
   // --------------------------------------------------------
-  // GET /sessions : Fetch Inbox + Default Pinned Administrators
+  // GET /sessions : Fetch Inbox + Default Pinned Administrators (Non-Staff)
   // --------------------------------------------------------
   fastify.get(
     "/sessions",
@@ -127,8 +245,9 @@ export default async function chatRoutes(fastify: FastifyInstance) {
     async (req: AuthenticatedRequest, reply) => {
       try {
         const userId = String(req.userId!);
+        const requesterIsStaff = isStaffRole(getUserActiveRole(req));
 
-        const [sessions, adminUsers, onlineUsersArray] = await Promise.all([
+        const [sessions, adminUsers] = await Promise.all([
           db
             .selectFrom("chat_sessions as cs")
             .leftJoin("users as partner", (join) =>
@@ -154,7 +273,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
               "partner.roles as partnerRoles",
             ])
             .select(() =>
-              sql<boolean>`(partner.roles && ARRAY['ADMINISTRATOR', 'SUPPORT']::text[] OR partner.role IN ('ADMINISTRATOR', 'SUPPORT'))`.as(
+              sql<boolean>`(partner.roles && ${[...STAFF_ROLES]}::text[] OR partner.role IN ('ADMINISTRATOR', 'SUPER_ADMIN', 'SUPPORT'))`.as(
                 "isAdmin",
               ),
             )
@@ -182,56 +301,61 @@ export default async function chatRoutes(fastify: FastifyInstance) {
             .orderBy("cs.updated_at", "desc")
             .execute(),
 
-          db
-            .selectFrom("users")
-            .select(["id", "name", "image", "role", "created_at"])
-            .where(sql<boolean>`'ADMINISTRATOR' = ANY(roles)`)
-            .where("auth_status", "=", "ACTIVE")
-            .where("deleted_at", "is", null)
-            .where("id", "!=", userId)
-            .orderBy("created_at", "asc")
-            .execute(),
-
-          redis.smembers("online_users"),
+          // Only pin default virtual admin contacts for Customer / Worker apps
+          requesterIsStaff
+            ? Promise.resolve([])
+            : db
+                .selectFrom("users")
+                .select(["id", "name", "image", "role", "created_at"])
+                .where(
+                  sql<boolean>`roles && ARRAY['ADMINISTRATOR', 'SUPER_ADMIN']::text[]`,
+                )
+                .where("auth_status", "=", "ACTIVE")
+                .where("deleted_at", "is", null)
+                .where("id", "!=", userId)
+                .orderBy("created_at", "asc")
+                .execute(),
         ]);
 
-        const onlineUsersSet = new Set(onlineUsersArray);
-
         const existingPartnerIds = new Set<string>();
-        const allPartnerIdsToCheckLastSeen: string[] = [];
+        const allPartnerIds: string[] = [];
 
         for (const s of sessions) {
           const pid = String(s.user1_id === userId ? s.user2_id : s.user1_id);
           existingPartnerIds.add(pid);
-          if (!onlineUsersSet.has(pid)) {
-            allPartnerIdsToCheckLastSeen.push(pid);
-          }
+          allPartnerIds.push(pid);
         }
 
         for (const admin of adminUsers) {
           const adminId = String(admin.id);
-          if (
-            !existingPartnerIds.has(adminId) &&
-            !onlineUsersSet.has(adminId)
-          ) {
-            allPartnerIdsToCheckLastSeen.push(adminId);
+          if (!existingPartnerIds.has(adminId)) {
+            allPartnerIds.push(adminId);
           }
         }
 
+        const onlineUsersSet = await getOnlineUsersSet(allPartnerIds);
+        const offlinePartnerIds = allPartnerIds.filter(
+          (pid) => !onlineUsersSet.has(pid),
+        );
+
         const lastSeenMap = new Map<string, string>();
-        if (allPartnerIdsToCheckLastSeen.length > 0) {
-          const pipeline = redis.pipeline();
-          for (const pid of allPartnerIdsToCheckLastSeen) {
-            pipeline.get(`last_seen:${pid}`);
-          }
-          const lastSeenResults = await pipeline.exec();
-          if (lastSeenResults) {
-            allPartnerIdsToCheckLastSeen.forEach((pid, idx) => {
-              const val = lastSeenResults[idx]?.[1];
-              if (val) {
-                lastSeenMap.set(pid, String(val));
-              }
-            });
+        if (offlinePartnerIds.length > 0) {
+          try {
+            const pipeline = redis.pipeline();
+            for (const pid of offlinePartnerIds) {
+              pipeline.get(`last_seen:${pid}`);
+            }
+            const lastSeenResults = await pipeline.exec();
+            if (lastSeenResults) {
+              offlinePartnerIds.forEach((pid, idx) => {
+                const val = lastSeenResults[idx]?.[1];
+                if (val) {
+                  lastSeenMap.set(pid, String(val));
+                }
+              });
+            }
+          } catch {
+            // Optional presence metadata
           }
         }
 
@@ -291,8 +415,10 @@ export default async function chatRoutes(fastify: FastifyInstance) {
 
         const combined = [...formattedSessions, ...virtualAdminSessions].sort(
           (a, b) => {
-            if (a.isAdmin && !b.isAdmin) return -1;
-            if (!a.isAdmin && b.isAdmin) return 1;
+            if (!requesterIsStaff) {
+              if (a.isAdmin && !b.isAdmin) return -1;
+              if (!a.isAdmin && b.isAdmin) return 1;
+            }
 
             const aIsVirtual = a.id.startsWith("new_");
             const bIsVirtual = b.id.startsWith("new_");
@@ -337,7 +463,13 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           .where("id", "!=", userId);
 
         if (role !== "ALL") {
-          query = query.where(sql<boolean>`${role} = ANY(roles)`);
+          if (role === "ADMINISTRATOR") {
+            query = query.where(
+              sql<boolean>`roles && ARRAY['ADMINISTRATOR', 'SUPER_ADMIN']::text[]`,
+            );
+          } else {
+            query = query.where(sql<boolean>`${role} = ANY(roles)`);
+          }
         }
 
         if (search) {
@@ -351,12 +483,14 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           );
         }
 
-        const [users, onlineUsersArray] = await Promise.all([
-          query.orderBy("created_at", "desc").limit(limit).execute(),
-          redis.smembers("online_users"),
-        ]);
+        const users = await query
+          .orderBy("created_at", "desc")
+          .limit(limit)
+          .execute();
 
-        const onlineSet = new Set(onlineUsersArray);
+        const onlineSet = await getOnlineUsersSet(
+          users.map((u) => String(u.id)),
+        );
 
         return reply.status(200).send(
           users.map((u) => ({
@@ -405,15 +539,22 @@ export default async function chatRoutes(fastify: FastifyInstance) {
             const adminUser = await db
               .selectFrom("users")
               .select("id")
-              .where(
-                sql<boolean>`roles && ARRAY['ADMINISTRATOR', 'SUPPORT']::text[]`,
-              )
+              .where(sql<boolean>`roles && ${[...STAFF_ROLES]}::text[]`)
               .where("auth_status", "=", "ACTIVE")
               .where("deleted_at", "is", null)
+              .orderBy("created_at", "asc")
               .executeTakeFirst();
 
             if (!adminUser) return reply.status(200).send([]);
             targetUserId = String(adminUser.id);
+          } else if (!UUID_REGEX.test(targetUserId)) {
+            return reply
+              .status(400)
+              .send({ error: "Некорректный ID собеседника" });
+          }
+
+          if (targetUserId === userId) {
+            return reply.status(200).send([]);
           }
 
           const [user1_id, user2_id] = [userId, targetUserId].sort((a, b) =>
@@ -481,6 +622,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
     async (req: AuthenticatedRequest, reply) => {
       try {
         const userId = String(req.userId!);
+        const readerAppContext = normalizeAppContext(getUserActiveRole(req));
         const { sessionId } = req.params as { sessionId: string };
 
         if (sessionId.startsWith("new_")) {
@@ -515,21 +657,27 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           .where("is_read", "=", false)
           .executeTakeFirst();
 
-        req.server.io
-          ?.to(`user_${partnerId}`)
-          .emit("messages_read_by_recipient", {
-            chatSessionId: sessionId,
-            readerId: userId,
-            readAt: nowIso,
-          });
-        req.server.io?.to(`user_${userId}`).emit("read_status_synced", {
-          chatSessionId: sessionId,
-          partnerId,
-        });
+        const updatedCount = Number(res.numUpdatedRows ?? 0);
 
-        return reply
-          .status(200)
-          .send({ updated: Number(res.numUpdatedRows ?? 0) });
+        if (updatedCount > 0 && req.server.io) {
+          req.server.io
+            .to(`user_${partnerId}`)
+            .emit("messages_read_by_recipient", {
+              chatSessionId: sessionId,
+              readerId: userId,
+              readAt: nowIso,
+            });
+
+          const readerRoom = readerAppContext
+            ? getUserAppRoom(userId, readerAppContext)
+            : `user_${userId}`;
+          req.server.io.to(readerRoom).emit("read_status_synced", {
+            chatSessionId: sessionId,
+            partnerId,
+          });
+        }
+
+        return reply.status(200).send({ updated: updatedCount });
       } catch (error: unknown) {
         req.log.error(error, "Mark Messages Read Error");
         return reply.status(500).send({ error: "Internal server error" });
@@ -552,17 +700,20 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           const adminUser = await db
             .selectFrom("users")
             .select(["id"])
-            .where(
-              sql<boolean>`roles && ARRAY['ADMINISTRATOR', 'SUPPORT']::text[]`,
-            )
+            .where(sql<boolean>`roles && ${[...STAFF_ROLES]}::text[]`)
             .where("auth_status", "=", "ACTIVE")
             .where("deleted_at", "is", null)
+            .orderBy("created_at", "asc")
             .executeTakeFirst();
 
           if (!adminUser) {
             return reply.status(404).send({ error: "Admin not found" });
           }
           partnerId = String(adminUser.id);
+        } else if (!UUID_REGEX.test(partnerId)) {
+          return reply
+            .status(400)
+            .send({ error: "Некорректный ID собеседника" });
         }
 
         if (userId === partnerId) {
@@ -582,38 +733,9 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           return reply.status(404).send({ error: "Пользователь не найден" });
         }
 
-        const [user1_id, user2_id] = [userId, partnerId].sort((a, b) =>
-          a.localeCompare(b),
-        );
-
-        let session = await db
-          .selectFrom("chat_sessions")
-          .selectAll()
-          .where("user1_id", "=", user1_id)
-          .where("user2_id", "=", user2_id)
-          .executeTakeFirst();
-
-        if (!session) {
-          session = await db
-            .insertInto("chat_sessions")
-            .values({
-              user1_id,
-              user2_id,
-              status: "OPEN",
-            })
-            .returningAll()
-            .executeTakeFirstOrThrow();
-        } else {
-          session = await db
-            .updateTable("chat_sessions")
-            .set({
-              status: "OPEN",
-              updated_at: sql`now()`,
-            })
-            .where("id", "=", session.id)
-            .returningAll()
-            .executeTakeFirstOrThrow();
-        }
+        const { session } = await findOrCreateChatSession(userId, partnerId, {
+          reopenExisting: true,
+        });
 
         const [lastMsgRow, unreadRow, isOnlineVal, lastSeenVal] =
           await Promise.all([
@@ -631,15 +753,15 @@ export default async function chatRoutes(fastify: FastifyInstance) {
               .where("sender_id", "=", partnerId)
               .where("is_read", "=", false)
               .executeTakeFirst(),
-            redis.sismember("online_users", partnerId),
-            redis.get(`last_seen:${partnerId}`),
+            redis.sismember("online_users", partnerId).catch(() => 0),
+            redis.get(`last_seen:${partnerId}`).catch(() => null),
           ]);
 
         const isAdmin = hasStaffCapability(partnerUser);
         const lastMessagePreview = lastMsgRow
           ? lastMsgRow.text || (lastMsgRow.image_url ? "📷 Фото" : null)
           : null;
-        const isOnline = Boolean(isOnlineVal);
+        const isOnline = isOnlineVal === 1;
 
         return reply.status(200).send({
           id: session.id,
@@ -677,7 +799,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
   );
 
   // --------------------------------------------------------
-  // POST /messages : Send a chat message, trigger Socket, App-Scoped FCM & Auto-Reply
+  // POST /messages : Send chat message -> App-Scoped Socket + Deduplicated High-Speed FCM
   // --------------------------------------------------------
   fastify.post(
     "/messages",
@@ -686,6 +808,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
       try {
         const senderId = String(req.userId!);
         const senderActiveRole = getUserActiveRole(req);
+        const senderAppContext = normalizeAppContext(senderActiveRole);
         const senderIsStaff = isStaffRole(senderActiveRole);
 
         const parsedBody = SendMessageSchema.parse(req.body);
@@ -718,11 +841,10 @@ export default async function chatRoutes(fastify: FastifyInstance) {
             const adminUser = await db
               .selectFrom("users")
               .select(["id", "role", "roles"])
-              .where(
-                sql<boolean>`roles && ARRAY['ADMINISTRATOR', 'SUPPORT']::text[]`,
-              )
+              .where(sql<boolean>`roles && ${[...STAFF_ROLES]}::text[]`)
               .where("auth_status", "=", "ACTIVE")
               .where("deleted_at", "is", null)
+              .orderBy("created_at", "asc")
               .executeTakeFirst();
 
             if (!adminUser) {
@@ -734,6 +856,12 @@ export default async function chatRoutes(fastify: FastifyInstance) {
             recipientUser = adminUser;
             isToAdmin = true;
           } else {
+            if (!UUID_REGEX.test(resolvedPartnerId)) {
+              return reply
+                .status(400)
+                .send({ error: "Некорректный ID получателя" });
+            }
+
             const targetUser = await db
               .selectFrom("users")
               .select(["id", "role", "roles"])
@@ -758,26 +886,11 @@ export default async function chatRoutes(fastify: FastifyInstance) {
 
           recipientId = resolvedPartnerId;
 
-          const [user1_id, user2_id] = [senderId, recipientId].sort((a, b) =>
-            a.localeCompare(b),
+          const { session, isNew } = await findOrCreateChatSession(
+            senderId,
+            recipientId,
           );
-
-          let session = await db
-            .selectFrom("chat_sessions")
-            .select("id")
-            .where("user1_id", "=", user1_id)
-            .where("user2_id", "=", user2_id)
-            .executeTakeFirst();
-
-          if (!session) {
-            isNewAdminSession = isToAdmin;
-            session = await db
-              .insertInto("chat_sessions")
-              .values({ user1_id, user2_id, status: "OPEN" })
-              .returning("id")
-              .executeTakeFirstOrThrow();
-          }
-
+          isNewAdminSession = isNew && isToAdmin;
           actualSessionId = String(session.id);
         } else {
           if (!UUID_REGEX.test(actualSessionId)) {
@@ -805,12 +918,20 @@ export default async function chatRoutes(fastify: FastifyInstance) {
             .selectFrom("users")
             .select(["id", "role", "roles"])
             .where("id", "=", recipientId)
+            .where("deleted_at", "is", null)
             .executeTakeFirst();
 
-          recipientUser = partnerUser ?? null;
-          isToAdmin = partnerUser ? hasStaffCapability(partnerUser) : false;
+          if (!partnerUser) {
+            return reply
+              .status(404)
+              .send({ error: "Собеседник больше не доступен" });
+          }
+
+          recipientUser = partnerUser;
+          isToAdmin = hasStaffCapability(partnerUser);
         }
 
+        // Persist message, bump session timestamp, and read sender name concurrently
         const newMessage = await db
           .insertInto("chat_messages")
           .values({
@@ -823,49 +944,66 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           .returningAll()
           .executeTakeFirstOrThrow();
 
-        await db
-          .updateTable("chat_sessions")
-          .set({ status: "OPEN", updated_at: sql`now()` })
-          .where("id", "=", actualSessionId)
-          .execute();
-
-        if (req.server.io) {
-          const ioEmitter = req.server.io
-            .to(`user_${recipientId}`)
-            .to(`user_${senderId}`);
-
-          if (isToAdmin) {
-            ioEmitter.to("admin_room");
-          }
-          ioEmitter.emit("receive_message", newMessage);
-        }
-
-        const sender = await db
-          .selectFrom("users")
-          .select("name")
-          .where("id", "=", senderId)
-          .executeTakeFirst();
+        const [, sender] = await Promise.all([
+          db
+            .updateTable("chat_sessions")
+            .set({ status: "OPEN", updated_at: sql`now()` })
+            .where("id", "=", actualSessionId)
+            .execute(),
+          db
+            .selectFrom("users")
+            .select("name")
+            .where("id", "=", senderId)
+            .executeTakeFirst(),
+        ]);
 
         const recipientAppContext = recipientUser
           ? resolveRecipientAppContext(recipientUser, senderActiveRole)
           : null;
 
-        notifyUser({
+        // 1. Instant App-Scoped Socket.io Delivery (prevents cross-app dual-role bleed)
+        if (req.server.io && recipientId) {
+          const recipientRoom = recipientAppContext
+            ? getUserAppRoom(recipientId, recipientAppContext)
+            : `user_${recipientId}`;
+          const senderRoom = senderAppContext
+            ? getUserAppRoom(senderId, senderAppContext)
+            : `user_${senderId}`;
+
+          req.server.io
+            .to(recipientRoom)
+            .to(senderRoom)
+            .emit("receive_message", newMessage);
+        }
+
+        // 2. Non-Blocking Redis Stream -> High-Priority FCM HTTP v1 (deduplicated via chat_<msgId>)
+        const chatNotificationId = `chat_${newMessage.id}`;
+        await notifyUser({
           userId: recipientId!,
           appContext: recipientAppContext,
           title: `Новое сообщение от ${sender?.name || "Пользователя"}`,
           body: messageText || "📷 Фото",
           type: "CHAT_FCM",
+          urgency: "URGENT",
+          ttlSeconds: 86_400,
+          collapseKey: `chat_${actualSessionId}`,
+          imageUrl,
+          dedupeKey: `chat_msg:${newMessage.id}`,
+          dedupeTtlSec: 300,
           data: {
+            notificationId: chatNotificationId,
+            messageId: String(newMessage.id),
             sessionId: actualSessionId,
             partnerId: senderId,
+            senderId,
             url: `/chat/${actualSessionId}/${senderId}`,
           },
           saveToDb: false,
-        }).catch((err) => fastify.log.error(err, "FCM Dispatch Error"));
+        }).catch((err) => fastify.log.error(err, "FCM Chat Dispatch Error"));
 
+        // 3. First-contact auto-reply for brand-new user -> admin chats
         if (isNewAdminSession && !senderIsStaff && recipientId) {
-          setTimeout(async () => {
+          const autoReplyTimer = setTimeout(async () => {
             try {
               const autoReply = await db
                 .insertInto("chat_messages")
@@ -884,15 +1022,20 @@ export default async function chatRoutes(fastify: FastifyInstance) {
                 .where("id", "=", actualSessionId)
                 .execute();
 
+              const senderRoom = senderAppContext
+                ? getUserAppRoom(senderId, senderAppContext)
+                : `user_${senderId}`;
+              const adminRoom = getUserAppRoom(recipientId!, "ADMINISTRATOR");
+
               fastify.io
-                ?.to(`user_${senderId}`)
-                .to(`user_${recipientId}`)
-                .to("admin_room")
+                ?.to(senderRoom)
+                .to(adminRoom)
                 .emit("receive_message", autoReply);
             } catch (err) {
               fastify.log.error(err, "Failed to send auto-reply");
             }
           }, 1500);
+          autoReplyTimer.unref();
         }
 
         return reply.status(201).send({
@@ -913,7 +1056,7 @@ export default async function chatRoutes(fastify: FastifyInstance) {
   );
 
   // --------------------------------------------------------
-  // GET /upload/presigned-url : Get direct upload URL for chat images
+  // GET /upload/presigned-url : Direct upload URL (with session ownership check)
   // --------------------------------------------------------
   fastify.get(
     "/upload/presigned-url",
@@ -927,12 +1070,33 @@ export default async function chatRoutes(fastify: FastifyInstance) {
           req.query,
         );
 
+        let verifiedSessionId: string | undefined;
+        if (sessionId && !sessionId.startsWith("new_")) {
+          if (!UUID_REGEX.test(sessionId)) {
+            return reply.status(400).send({ error: "Некорректный ID сессии" });
+          }
+
+          const session = await db
+            .selectFrom("chat_sessions")
+            .select(["user1_id", "user2_id"])
+            .where("id", "=", sessionId)
+            .executeTakeFirst();
+
+          if (
+            !session ||
+            (session.user1_id !== userId && session.user2_id !== userId)
+          ) {
+            return reply.status(403).send({ error: "Access denied" });
+          }
+          verifiedSessionId = sessionId;
+        }
+
         const result = await generatePresignedUrl(
           userId,
           fileName,
           "chats",
           role,
-          sessionId,
+          verifiedSessionId,
         );
 
         return reply.status(200).send(result);

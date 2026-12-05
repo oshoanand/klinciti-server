@@ -57,6 +57,14 @@ function parseFields(fields: string[]): Record<string, string> {
   return out;
 }
 
+function getErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isNoGroupError(err: unknown): boolean {
+  return getErrorMessage(err).includes("NOGROUP");
+}
+
 export class CommissionNotificationConsumer {
   private client: Redis | null = null;
   private isRunning = false;
@@ -65,22 +73,13 @@ export class CommissionNotificationConsumer {
 
   async start(): Promise<void> {
     if (this.isRunning) return;
+
     this.client = redis.duplicate({
       maxRetriesPerRequest: null,
       enableReadyCheck: true,
     });
 
-    try {
-      await this.client.xgroup(
-        "CREATE",
-        STREAM_KEY,
-        CONSUMER_GROUP,
-        "0",
-        "MKSTREAM",
-      );
-    } catch (err: unknown) {
-      if (!String(err).includes("BUSYGROUP")) throw err;
-    }
+    await this.ensureConsumerGroup();
 
     this.isRunning = true;
     this.loopPromise = this.runLoop();
@@ -90,10 +89,95 @@ export class CommissionNotificationConsumer {
   }
 
   async stop(): Promise<void> {
+    if (!this.isRunning) return;
     this.isRunning = false;
-    await this.loopPromise?.catch(() => {});
-    await this.client?.quit().catch(() => this.client?.disconnect());
-    this.client = null;
+
+    if (this.loopPromise) {
+      await this.loopPromise.catch(() => {});
+      this.loopPromise = null;
+    }
+
+    if (this.client) {
+      await this.client.quit().catch(() => this.client?.disconnect());
+      this.client = null;
+    }
+
+    console.log("🛑 Commission Notification Consumer stopped gracefully");
+  }
+
+  private async ensureConsumerGroup(): Promise<void> {
+    if (!this.client) return;
+    try {
+      await this.client.xgroup(
+        "CREATE",
+        STREAM_KEY,
+        CONSUMER_GROUP,
+        "0",
+        "MKSTREAM",
+      );
+    } catch (err: unknown) {
+      if (!getErrorMessage(err).includes("BUSYGROUP")) {
+        throw err;
+      }
+    }
+  }
+
+  private async safeAck(entryId: string): Promise<void> {
+    if (!this.client) return;
+    try {
+      await this.client.xack(STREAM_KEY, CONSUMER_GROUP, entryId);
+    } catch (err: unknown) {
+      if (isNoGroupError(err)) {
+        await this.ensureConsumerGroup().catch(() => {});
+        return;
+      }
+      throw err;
+    }
+  }
+
+  private async getDeliveryCount(entryId: string): Promise<number> {
+    if (!this.client) return 1;
+    try {
+      const pending = (await this.client.xpending(
+        STREAM_KEY,
+        CONSUMER_GROUP,
+        entryId,
+        entryId,
+        1,
+      )) as Array<[string, string, number, number]>;
+      return pending[0]?.[3] ?? 1;
+    } catch {
+      return 1;
+    }
+  }
+
+  private async sendToDlq(
+    entryId: string,
+    eventType: string,
+    rawPayload: string,
+    reason: string,
+  ): Promise<void> {
+    if (!this.client) return;
+
+    await this.client.xadd(
+      DLQ_STREAM_KEY,
+      "MAXLEN",
+      "~",
+      "5000",
+      "*",
+      "original_id",
+      entryId,
+      "event_type",
+      eventType || "UNKNOWN",
+      "payload",
+      rawPayload,
+      "error",
+      reason,
+      "failed_at",
+      new Date().toISOString(),
+    );
+
+    await this.safeAck(entryId);
   }
 
   private async runLoop(): Promise<void> {
@@ -127,7 +211,25 @@ export class CommissionNotificationConsumer {
         }
       } catch (err: unknown) {
         if (!this.isRunning) break;
-        console.error("❌ Commission Notification loop error:", err);
+        if (isNoGroupError(err)) {
+          console.warn(
+            `⚠️ Stream/group missing (${STREAM_KEY} / ${CONSUMER_GROUP}) — recreating...`,
+          );
+          try {
+            await this.ensureConsumerGroup();
+          } catch (recreateErr: unknown) {
+            console.error(
+              "❌ Failed to recreate commission notification group:",
+              getErrorMessage(recreateErr),
+            );
+            await new Promise((r) => setTimeout(r, 2000));
+          }
+          continue;
+        }
+        console.error(
+          "❌ Commission Notification loop error:",
+          getErrorMessage(err),
+        );
         await new Promise((r) => setTimeout(r, 2000));
       }
     }
@@ -136,24 +238,40 @@ export class CommissionNotificationConsumer {
   private async reclaimStuckPending(): Promise<void> {
     if (!this.client) return;
     this.lastClaimAt = Date.now();
-    try {
-      const [, claimed] = (await this.client.call(
-        "XAUTOCLAIM",
-        STREAM_KEY,
-        CONSUMER_GROUP,
-        CONSUMER_NAME,
-        String(CLAIM_IDLE_MS),
-        "0-0",
-        "COUNT",
-        String(BATCH_SIZE),
-      )) as [string, StreamEntry[], string[]];
 
-      for (const entry of claimed) {
-        if (!this.isRunning) break;
-        await this.processEntry(entry);
+    try {
+      let startId = "0-0";
+      while (this.isRunning) {
+        const [nextCursor, claimed] = (await this.client.call(
+          "XAUTOCLAIM",
+          STREAM_KEY,
+          CONSUMER_GROUP,
+          CONSUMER_NAME,
+          String(CLAIM_IDLE_MS),
+          startId,
+          "COUNT",
+          String(BATCH_SIZE),
+        )) as [string, StreamEntry[], string[]];
+
+        for (const entry of claimed) {
+          if (!this.isRunning) break;
+          await this.processEntry(entry);
+        }
+
+        if (nextCursor === "0-0" || claimed.length === 0) {
+          break;
+        }
+        startId = nextCursor;
       }
     } catch (err: unknown) {
-      console.warn("⚠️ Commission Notification XAUTOCLAIM failed:", err);
+      if (isNoGroupError(err)) {
+        await this.ensureConsumerGroup().catch(() => {});
+        return;
+      }
+      console.warn(
+        "⚠️ Commission Notification XAUTOCLAIM failed:",
+        getErrorMessage(err),
+      );
     }
   }
 
@@ -163,13 +281,24 @@ export class CommissionNotificationConsumer {
     const eventType = fields.event_type ?? "";
 
     if (!HANDLED_EVENTS.has(eventType)) {
-      await this.client.xack(STREAM_KEY, CONSUMER_GROUP, entryId);
+      await this.safeAck(entryId);
+      return;
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(fields.payload ?? "{}");
+    } catch {
+      await this.sendToDlq(
+        entryId,
+        eventType,
+        fields.payload ?? "",
+        "Malformed JSON payload",
+      );
       return;
     }
 
     try {
-      const payload = JSON.parse(fields.payload ?? "{}") as unknown;
-
       if (eventType === "WORKER_CASH_WARNING") {
         const data = WorkerDebtEventSchema.parse(payload);
         await notifyWorkerCommissionDue({
@@ -232,12 +361,14 @@ export class CommissionNotificationConsumer {
         const amountRub = (data.amountKopeks / 100).toFixed(0);
         await notifyUser({
           userId: data.customerId,
+          appContext: "CUSTOMER",
           title: "Подтвердите оплату наличными",
           body: `Исполнитель отметил получение ${amountRub} ₽ наличными. Подтвердите оплату или сообщите о проблеме.`,
           type: "INFO",
+          urgency: "URGENT",
           dedupeKey: `cust_cash_confirm:${data.jobId}`,
           data: {
-            url: `/jobs/${data.jobId}`,
+            url: `/jobs/detail/${data.jobId}`,
             subType: "CUSTOMER_CASH_CONFIRM_REQUIRED",
             jobId: data.jobId,
             amountKopeks: data.amountKopeks,
@@ -245,38 +376,29 @@ export class CommissionNotificationConsumer {
         });
       }
 
-      await this.client.xack(STREAM_KEY, CONSUMER_GROUP, entryId);
+      await this.safeAck(entryId);
     } catch (err: unknown) {
-      const pending = (await this.client.xpending(
-        STREAM_KEY,
-        CONSUMER_GROUP,
-        entryId,
-        entryId,
-        1,
-      )) as Array<[string, string, number, number]>;
-      const attempts = pending[0]?.[3] ?? 1;
+      const reason = getErrorMessage(err);
 
-      if (attempts >= MAX_ATTEMPTS) {
-        await this.client.xadd(
-          DLQ_STREAM_KEY,
-          "MAXLEN",
-          "~",
-          "5000",
-          "*",
-          "original_id",
+      if (err instanceof z.ZodError) {
+        await this.sendToDlq(
           entryId,
-          "event_type",
           eventType,
-          "payload",
           fields.payload ?? "",
-          "error",
-          String(err),
+          `Validation error: ${err.issues.map((i) => i.message).join(", ")}`,
         );
-        await this.client.xack(STREAM_KEY, CONSUMER_GROUP, entryId);
+        return;
+      }
+
+      const attempts = await this.getDeliveryCount(entryId);
+      if (attempts >= MAX_ATTEMPTS) {
+        console.error(
+          `☠️ Moving commission notif ${eventType} (${entryId}) to DLQ after ${attempts} attempts: ${reason}`,
+        );
+        await this.sendToDlq(entryId, eventType, fields.payload ?? "", reason);
       } else {
         console.warn(
-          `⚠️ Commission notif retry ${attempts}/${MAX_ATTEMPTS}:`,
-          err,
+          `⚠️ Commission notif retry ${attempts}/${MAX_ATTEMPTS} (${eventType}): ${reason}`,
         );
       }
     }

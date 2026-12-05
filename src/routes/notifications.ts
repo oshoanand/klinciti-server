@@ -3,7 +3,9 @@ import { sql } from "kysely";
 import { z } from "zod";
 import { db } from "../db/index.js";
 import type { AppContext } from "../db/types.js";
+import { getUserAppRoom } from "../libs/socket.js";
 import { AuthenticatedRequest, verifyAuth } from "../middlewares/auth.js";
+import { normalizeAppContext } from "../services/notification.js";
 
 const NotificationIdParamSchema = z.object({
   id: z.string().uuid("Некорректный ID уведомления"),
@@ -14,17 +16,17 @@ const PaginationQuerySchema = z.object({
   offset: z.coerce.number().int().min(0).default(0),
 });
 
-function resolveAppContext(req: AuthenticatedRequest): AppContext {
-  const active = (req.activeRole ?? req.userRole ?? "CUSTOMER")
-    .toString()
-    .trim()
-    .toUpperCase();
+function getSafeUserId(req: AuthenticatedRequest): string | null {
+  const id = req.userId ? String(req.userId).trim() : "";
+  return id.length > 0 ? id : null;
+}
 
-  if (active === "WORKER") return "WORKER";
-  if (active === "ADMINISTRATOR" || active === "SUPPORT") {
-    return "ADMINISTRATOR";
-  }
-  return "CUSTOMER";
+function resolveAppContext(req: AuthenticatedRequest): AppContext {
+  return (
+    normalizeAppContext(req.activeRole) ??
+    normalizeAppContext(req.userRole) ??
+    "CUSTOMER"
+  );
 }
 
 function parseNotificationData(raw: unknown): Record<string, unknown> | null {
@@ -53,7 +55,11 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
     { preHandler: [verifyAuth] },
     async (req: AuthenticatedRequest, reply: FastifyReply) => {
       try {
-        const userId = String(req.userId!);
+        const userId = getSafeUserId(req);
+        if (!userId) {
+          return reply.status(401).send({ error: "Требуется авторизация" });
+        }
+
         const appContext = resolveAppContext(req);
         const { limit, offset } = PaginationQuerySchema.parse(req.query ?? {});
 
@@ -128,7 +134,11 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
     { preHandler: [verifyAuth] },
     async (req: AuthenticatedRequest, reply: FastifyReply) => {
       try {
-        const userId = String(req.userId!);
+        const userId = getSafeUserId(req);
+        if (!userId) {
+          return reply.status(401).send({ error: "Требуется авторизация" });
+        }
+
         const appContext = resolveAppContext(req);
 
         const row = await db
@@ -164,7 +174,11 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
     { preHandler: [verifyAuth] },
     async (req: AuthenticatedRequest, reply: FastifyReply) => {
       try {
-        const userId = String(req.userId!);
+        const userId = getSafeUserId(req);
+        if (!userId) {
+          return reply.status(401).send({ error: "Требуется авторизация" });
+        }
+
         const appContext = resolveAppContext(req);
 
         const res = await db
@@ -180,10 +194,21 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
           )
           .executeTakeFirst();
 
+        const updatedCount = Number(res.numUpdatedRows ?? 0);
+
+        if (updatedCount > 0 && req.server.io) {
+          req.server.io
+            .to(getUserAppRoom(userId, appContext))
+            .emit("notifications_read_synced", {
+              appContext,
+              all: true,
+            });
+        }
+
         return reply.status(200).send({
           success: true,
           appContext,
-          updated: Number(res.numUpdatedRows ?? 0),
+          updated: updatedCount,
         });
       } catch (error: unknown) {
         req.log.error(error, "Mark all notifications read error");
@@ -200,7 +225,11 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
     { preHandler: [verifyAuth] },
     async (req: AuthenticatedRequest, reply: FastifyReply) => {
       try {
-        const userId = String(req.userId!);
+        const userId = getSafeUserId(req);
+        if (!userId) {
+          return reply.status(401).send({ error: "Требуется авторизация" });
+        }
+
         const appContext = resolveAppContext(req);
         const { id } = NotificationIdParamSchema.parse(req.params);
 
@@ -220,6 +249,15 @@ export default async function notificationRoutes(fastify: FastifyInstance) {
 
         if (!updated) {
           return reply.status(404).send({ error: "Уведомление не найдено" });
+        }
+
+        if (req.server.io) {
+          req.server.io
+            .to(getUserAppRoom(userId, appContext))
+            .emit("notifications_read_synced", {
+              appContext,
+              id: String(updated.id),
+            });
         }
 
         return reply.status(200).send({

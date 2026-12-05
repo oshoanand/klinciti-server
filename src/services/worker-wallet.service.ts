@@ -61,33 +61,46 @@ async function publishStreamEvent(
 
 export class WorkerWalletService {
   // --------------------------------------------------------------------------
-  // COMMISSION CALCULATION (UNIFIED ON cashSettingsService)
+  // COMMISSION CALCULATION (SINGLE SOURCE OF TRUTH VIA cashSettingsService)
   // --------------------------------------------------------------------------
-  async calculateCashCommissionKopeks(jobTotalKopeks: number): Promise<{
+  computeCashCommissionKopeksSync(
+    jobTotalKopeks: number,
+    settings: PlatformCashConfig,
+  ): {
     commissionKopeks: number;
     commissionBps: number;
-  }> {
-    const settings = await db
-      .selectFrom("platform_finance_settings")
-      .select(["default_commission_bps"])
-      .where("id", "=", 1)
-      .executeTakeFirst();
+  } {
+    const commissionBps = settings.cashCommissionBps;
 
-    const commissionBps = Number(
-      settings?.default_commission_bps ??
-        process.env.CASH_COMMISSION_BPS ??
-        process.env.PLATFORM_COMMISSION_BPS ??
-        1000,
-    );
+    if (
+      !Number.isFinite(jobTotalKopeks) ||
+      jobTotalKopeks <= 0 ||
+      commissionBps <= 0
+    ) {
+      return { commissionKopeks: 0, commissionBps };
+    }
 
-    const commissionKopeks = Math.round(
-      (jobTotalKopeks * commissionBps) / 10_000,
+    const rawCommission = Math.round((jobTotalKopeks * commissionBps) / 10_000);
+    const commissionKopeks = Math.min(
+      Math.round(jobTotalKopeks),
+      Math.max(settings.minCommissionKopeks, rawCommission),
     );
 
     return {
       commissionKopeks,
       commissionBps,
     };
+  }
+
+  async calculateCashCommissionKopeks(
+    jobTotalKopeks: number,
+    config?: PlatformCashConfig,
+  ): Promise<{
+    commissionKopeks: number;
+    commissionBps: number;
+  }> {
+    const settings = config ?? (await cashSettingsService.getConfig());
+    return this.computeCashCommissionKopeksSync(jobTotalKopeks, settings);
   }
 
   // --------------------------------------------------------------------------
@@ -168,13 +181,13 @@ export class WorkerWalletService {
     input: LedgerMutationInput,
     config?: PlatformCashConfig,
   ): Promise<WalletSnapshot> {
-    if (!Number.isInteger(input.amountKopeks) || input.amountKopeks === 0) {
-      throw new Error("amountKopeks must be a non-zero integer");
+    if (!Number.isSafeInteger(input.amountKopeks) || input.amountKopeks === 0) {
+      throw new Error("amountKopeks must be a non-zero safe integer");
     }
 
     const settings = config ?? (await cashSettingsService.getConfig());
 
-    // 1. Acquire row-level lock first so concurrent requests serialize
+    // 1. Acquire row-level lock first so concurrent requests for this worker serialize
     const wallet = await this.lockWallet(
       tx,
       input.workerId,
@@ -336,14 +349,19 @@ export class WorkerWalletService {
   }
 
   // --------------------------------------------------------------------------
-  // GUARD BEFORE ASSIGNING / ACCEPTING ANY CASH JOB
+  // GUARD BEFORE ASSIGNING / ACCEPTING / SELECTING CASH FOR ANY JOB
   // --------------------------------------------------------------------------
   async assertWorkerCanAcceptCash(
     workerId: string,
     projectedCommissionKopeks = 0,
   ): Promise<{ allowed: boolean; reason?: string }> {
-    const [settings, wallet] = await Promise.all([
+    const [settings, user, wallet] = await Promise.all([
       cashSettingsService.getConfig(),
+      db
+        .selectFrom("users")
+        .select(["auth_status", "deleted_at"])
+        .where("id", "=", workerId)
+        .executeTakeFirst(),
       db
         .selectFrom("worker_wallets")
         .selectAll()
@@ -358,20 +376,38 @@ export class WorkerWalletService {
       };
     }
 
-    if (!wallet) return { allowed: true };
+    if (!user || user.deleted_at !== null) {
+      return {
+        allowed: false,
+        reason: "Аккаунт исполнителя недоступен.",
+      };
+    }
 
-    if (wallet.manual_cash_ban) {
+    if (user.auth_status === "BLOCKED") {
+      return {
+        allowed: false,
+        reason:
+          "Прием наличных недоступен: аккаунт исполнителя временно приостановлен.",
+      };
+    }
+
+    const balance = wallet ? Number(wallet.balance_kopeks) : 0;
+    const limit = wallet
+      ? Number(wallet.debt_limit_kopeks)
+      : settings.defaultDebtLimitKopeks;
+    const debtSince = wallet?.debt_since ? new Date(wallet.debt_since) : null;
+
+    if (wallet?.manual_cash_ban) {
       return {
         allowed: false,
         reason: "Прием наличных отключен администратором.",
       };
     }
 
-    const balance = Number(wallet.balance_kopeks);
-    const limit = Number(wallet.debt_limit_kopeks);
-    const debtSince = wallet.debt_since ? new Date(wallet.debt_since) : null;
-
-    if (!wallet.can_accept_cash || this.isBalanceOverLimit(balance, limit)) {
+    if (
+      (wallet && !wallet.can_accept_cash) ||
+      this.isBalanceOverLimit(balance, limit)
+    ) {
       return {
         allowed: false,
         reason: `Превышен лимит долга по комиссии (${(Math.abs(balance) / 100).toFixed(0)} ₽). Погасите баланс для приема заказов за наличные.`,
@@ -419,10 +455,11 @@ export class WorkerWalletService {
   }): Promise<WalletSnapshot> {
     if (
       params.debtLimitKopeks !== undefined &&
-      (!Number.isInteger(params.debtLimitKopeks) || params.debtLimitKopeks > 0)
+      (!Number.isSafeInteger(params.debtLimitKopeks) ||
+        params.debtLimitKopeks > 0)
     ) {
       throw new Error(
-        "debtLimitKopeks must be a non-positive integer (e.g. -300000)",
+        "debtLimitKopeks must be a non-positive safe integer (e.g. -300000)",
       );
     }
 

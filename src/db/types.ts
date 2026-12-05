@@ -87,6 +87,7 @@ export type NotificationType =
   | "WARNING"
   | "PROMO"
   | "SYSTEM"
+  | "JOB"
   | "CHAT_FCM";
 
 export type WorkerDebtPaymentStatus =
@@ -95,6 +96,14 @@ export type WorkerDebtPaymentStatus =
   | "CONFIRMED"
   | "FAILED"
   | "CANCELED";
+
+export type ReviewDirection = "CUSTOMER_TO_WORKER" | "WORKER_TO_CUSTOMER";
+export type ReviewStatus =
+  | "PENDING_MODERATION"
+  | "PUBLISHED"
+  | "HIDDEN"
+  | "REJECTED";
+export type ReviewAppealStatus = "NONE" | "PENDING" | "UPHELD" | "DISMISSED";
 
 export type TargetType = "token" | "topic" | "FCM" | "EMAIL" | "SMS";
 
@@ -194,6 +203,11 @@ export interface GarbageDisposerDatabase {
   verification_tokens: VerificationTokenTable;
   user_fcm_tokens: UserFcmTokensTable;
 
+  // Job Review
+  review_settings: ReviewSettingsTable;
+  job_reviews: JobReviewsTable;
+  review_audit_logs: ReviewAuditLogsTable;
+
   // Chat
   chat_sessions: ChatSessionTable;
   chat_messages: ChatMessageTable;
@@ -238,6 +252,9 @@ export interface UsersTable {
   role: UserRole;
   /** Unified multi-role capabilities: e.g. ["CUSTOMER", "WORKER"] */
   roles: ColumnType<UserRole[], UserRole[] | undefined, UserRole[]>;
+
+  customer_rating: Generated<string>;
+  customer_reviews_count: Generated<number>;
 
   email_verified: NullableTimestamp;
   mobile_verified: NullableTimestamp;
@@ -322,6 +339,9 @@ export interface WorkerProfileTable {
   checking_account: string | null; // 20 digits
   correspondent_account: string | null; // 20 digits
 
+  rating: Generated<string>;
+  reviews_count: Generated<number>;
+
   tax_id: string | null;
   payout_details: string | null;
   moderation_status: Generated<ModerationStatus>;
@@ -329,7 +349,7 @@ export interface WorkerProfileTable {
   onboarding_completed: Generated<boolean>;
   onboarding_completed_at: NullableTimestamp;
   rejection_reason: string | null;
-  rating: Generated<number>;
+
   payout_blocked: Generated<boolean>;
   payout_block_reason: NullableColumn<string>;
   payout_blocked_at: NullableTimestamp;
@@ -388,6 +408,72 @@ export interface JobsTable {
   updated_at: Timestamp;
   completed_at: NullableTimestamp;
   last_broadcast_at: NullableTimestamp;
+}
+
+export interface ReviewSettingsTable {
+  id: Generated<number>;
+  is_enabled: Generated<boolean>;
+  allow_customer_to_worker: Generated<boolean>;
+  allow_worker_to_customer: Generated<boolean>;
+  require_full_payment: Generated<boolean>;
+  double_blind_enabled: Generated<boolean>;
+  pre_moderation_enabled: Generated<boolean>;
+  review_window_days: Generated<number>;
+  auto_flag_max_rating: Generated<number>;
+  require_comment_on_low_rating: Generated<boolean>;
+  allow_worker_reply: Generated<boolean>;
+  allow_appeals: Generated<boolean>;
+  updated_by: string | null;
+  updated_at: Timestamp;
+}
+
+export interface JobReviewsTable {
+  id: Generated<string>;
+  job_id: string;
+  reviewer_id: string;
+  reviewee_id: string;
+  direction: ReviewDirection;
+  rating: number;
+  tags: Generated<string[]>;
+  comment: string | null;
+  status: Generated<ReviewStatus>;
+  is_revealed: Generated<boolean>;
+  reveal_at: Timestamp | null;
+  exclude_from_rating: Generated<boolean>;
+  is_flagged: Generated<boolean>;
+  is_pinned: Generated<boolean>;
+  reply_text: string | null;
+  replied_at: Timestamp | null;
+  reply_hidden: Generated<boolean>;
+  appeal_status: Generated<ReviewAppealStatus>;
+  appeal_reason: string | null;
+  appeal_details: string | null;
+  appealed_by: string | null;
+  appealed_at: Timestamp | null;
+  appeal_resolved_by: string | null;
+  appeal_resolved_at: Timestamp | null;
+  appeal_resolution_note: string | null;
+  admin_note: string | null;
+  moderated_by: string | null;
+  moderated_at: Timestamp | null;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+  is_edited: Generated<boolean>;
+  edited_at: Timestamp | null;
+  deleted_at: Timestamp | null;
+  deleted_by: string | null;
+  admin_reply_text: string | null;
+  admin_replied_at: Timestamp | null;
+  admin_replied_by: string | null;
+}
+
+export interface ReviewAuditLogsTable {
+  id: Generated<string>;
+  review_id: string | null;
+  actor_id: string;
+  action: string;
+  details: Generated<Json>;
+  created_at: Generated<Timestamp>;
 }
 
 export interface CategoryTable {

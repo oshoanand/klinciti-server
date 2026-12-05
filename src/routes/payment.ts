@@ -28,6 +28,7 @@ import {
   unlinkUserCard,
   saveLinkedCardFromWebhook,
 } from "../services/payment-orchestrator.js";
+import { sendPaidJobReviewPrompts } from "../services/review.service.js";
 
 // ========================================================
 // CONSTANTS, ZOD SCHEMAS & HELPERS
@@ -1047,6 +1048,42 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
             type: "INFO",
             data: { jobId: payment.job_id, type: "PAYMENT" },
           });
+
+          // Unlock optional two-sided review prompts for both Customer & Worker (non-blocking)
+          void (async () => {
+            try {
+              const participantIds = [
+                payment.customer_id,
+                payment.worker_id,
+              ].filter((id): id is string => Boolean(id));
+
+              const users =
+                participantIds.length > 0
+                  ? await db
+                      .selectFrom("users")
+                      .select(["id", "name"])
+                      .where("id", "in", participantIds)
+                      .execute()
+                  : [];
+
+              const nameMap = new Map(users.map((u) => [u.id, u.name]));
+
+              await sendPaidJobReviewPrompts({
+                jobId: payment.job_id,
+                customerId: payment.customer_id,
+                workerId: payment.worker_id,
+                customerName: nameMap.get(payment.customer_id) ?? null,
+                workerName: payment.worker_id
+                  ? (nameMap.get(payment.worker_id) ?? null)
+                  : null,
+              });
+            } catch (promptErr: unknown) {
+              req.log.warn(
+                promptErr,
+                "Failed to dispatch paid-job review prompts after card capture",
+              );
+            }
+          })();
 
           executeNominalAccountPayout(payment.id).catch((err: unknown) => {
             req.log.error(err, "Automated E2C Nominal Account Payout Failed");
