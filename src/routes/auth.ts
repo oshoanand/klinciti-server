@@ -15,10 +15,23 @@ import {
   dispatchOTP,
 } from "../utils/helper.js";
 import { markOAuthCompletedInCache } from "../middlewares/require-completed-oauth.js";
+import {
+  extractClientDevice,
+  toAuditDevicePayload,
+} from "../utils/client-device.js";
+import { logAuditEvent } from "../services/audit.js";
 
 const MAX_OTP_ATTEMPTS = 5;
 const OTP_TTL_SECONDS = 600;
 const RESEND_COOLDOWN_SECONDS = 50;
+const MAX_LOGIN_ATTEMPTS = 10;
+const LOGIN_LOCKOUT_SECONDS = 900; // 15 minutes
+
+// Constant-time mitigation so unknown accounts take the same bcrypt CPU time as valid ones
+const DUMMY_BCRYPT_HASH = bcrypt.hashSync(
+  crypto.randomBytes(24).toString("hex"),
+  10,
+);
 
 type MobileAppContext = "CUSTOMER" | "WORKER";
 
@@ -84,6 +97,16 @@ function extractHeaderAppContext(
   return undefined;
 }
 
+function getAuditRequestMeta(req: FastifyRequest): Record<string, unknown> {
+  const device = toAuditDevicePayload(
+    req.clientDevice ?? extractClientDevice(req),
+  );
+  return {
+    ip: req.ip,
+    ...(device ? { device } : {}),
+  };
+}
+
 function roleNotEnabledMessage(targetRole: MobileAppContext): string {
   return targetRole === "WORKER"
     ? "Этот аккаунт не зарегистрирован как исполнитель. Пройдите регистрацию исполнителя с этим же номером телефона."
@@ -110,12 +133,38 @@ function formatFullName(
   return built || fallback || "";
 }
 
+async function getLoginLockoutRemaining(key: string): Promise<number> {
+  const [attemptsRaw, ttl] = await Promise.all([
+    redis.get(key),
+    redis.ttl(key),
+  ]);
+  const attempts = Number(attemptsRaw ?? 0);
+  if (attempts >= MAX_LOGIN_ATTEMPTS && ttl > 0) {
+    return ttl;
+  }
+  return 0;
+}
+
+async function recordFailedLogin(key: string): Promise<number> {
+  const attempts = await redis.incr(key);
+  if (attempts === 1) {
+    await redis.expire(key, LOGIN_LOCKOUT_SECONDS);
+  }
+  return attempts;
+}
+
 // ==========================================
 // TYPES & ZOD SCHEMAS
 // ==========================================
 
 const IDENTIFIER_ERROR =
   "Введите корректный email или номер телефона (начинается с 7 или 8, 10 цифр)";
+
+const PasswordSchema = z
+  .string()
+  .min(8, "Пароль должен содержать минимум 8 символов")
+  .max(72, "Пароль не должен превышать 72 символа")
+  .regex(/^[a-zA-Z0-9]+$/, "Только латинские буквы и цифры");
 
 const OptionalMobileAppContextSchema = z.preprocess(
   (raw) => {
@@ -127,11 +176,12 @@ const OptionalMobileAppContextSchema = z.preprocess(
 );
 
 const AuthSchema = z.preprocess(
-  (raw: any) => {
+  (raw: unknown) => {
     if (typeof raw !== "object" || raw === null) return raw;
+    const obj = raw as Record<string, unknown>;
     return {
-      ...raw,
-      appContext: raw.appContext ?? raw.app_context ?? raw.role,
+      ...obj,
+      appContext: obj.appContext ?? obj.app_context ?? obj.role,
     };
   },
   z.object({
@@ -139,10 +189,7 @@ const AuthSchema = z.preprocess(
       .string()
       .min(1)
       .refine(validateIdentifier, { message: IDENTIFIER_ERROR }),
-    password: z
-      .string()
-      .min(8, "Пароль должен содержать минимум 8 символов")
-      .regex(/^[a-zA-Z0-9]+$/, "Только латинские буквы и цифры"),
+    password: PasswordSchema,
     appContext: OptionalMobileAppContextSchema,
   }),
 );
@@ -152,25 +199,19 @@ const AdminAuthSchema = z.object({
     .string()
     .min(1)
     .refine(validateIdentifier, { message: IDENTIFIER_ERROR }),
-  password: z
-    .string()
-    .min(8, "Пароль должен содержать минимум 8 символов")
-    .regex(/^[a-zA-Z0-9]+$/, "Только латинские буквы и цифры"),
+  password: PasswordSchema,
 });
 
 // Public registration strictly permits CUSTOMER or WORKER (never ADMINISTRATOR)
 const RegisterSchema = z.object({
-  firstName: z.string().trim().min(2, "Имя слишком короткое"),
-  middleName: z.string().trim().nullable().optional(),
-  lastName: z.string().trim().min(2, "Фамилия слишком короткая"),
+  firstName: z.string().trim().min(2, "Имя слишком короткое").max(80),
+  middleName: z.string().trim().max(80).nullable().optional(),
+  lastName: z.string().trim().min(2, "Фамилия слишком короткая").max(80),
   identifier: z
     .string()
     .min(1)
     .refine(validateIdentifier, { message: IDENTIFIER_ERROR }),
-  password: z
-    .string()
-    .min(8, "Минимум 8 символов")
-    .regex(/^[a-zA-Z0-9]+$/, "Только латинские буквы и цифры"),
+  password: PasswordSchema,
   termsAccepted: z.literal(true, {
     message: "Необходимо принять пользовательское соглашение",
   }),
@@ -178,16 +219,17 @@ const RegisterSchema = z.object({
 });
 
 const VerifyOtpSchema = z.preprocess(
-  (raw: any) => {
+  (raw: unknown) => {
     if (typeof raw !== "object" || raw === null) return raw;
+    const obj = raw as Record<string, unknown>;
     return {
-      ...raw,
-      identifier: (raw.identifier ?? raw.mobile ?? raw.phone ?? raw.email ?? "")
-        .toString()
-        .trim(),
-      otp: (raw.otp ?? raw.code ?? "").toString().trim(),
-      context: raw.context ? String(raw.context).toUpperCase() : "AUTH",
-      appContext: raw.appContext ?? raw.app_context ?? raw.role,
+      ...obj,
+      identifier: String(
+        obj.identifier ?? obj.mobile ?? obj.phone ?? obj.email ?? "",
+      ).trim(),
+      otp: String(obj.otp ?? obj.code ?? "").trim(),
+      context: obj.context ? String(obj.context).toUpperCase() : "AUTH",
+      appContext: obj.appContext ?? obj.app_context ?? obj.role,
     };
   },
   z.object({
@@ -195,7 +237,7 @@ const VerifyOtpSchema = z.preprocess(
       .string()
       .min(1, "Укажите email или номер телефона")
       .refine(validateIdentifier, { message: IDENTIFIER_ERROR }),
-    otp: z.string().min(4, "Введите код подтверждения"),
+    otp: z.string().regex(/^\d{4,8}$/, "Введите корректный код подтверждения"),
     context: z.enum(["AUTH", "REGISTER", "RESET"]).default("AUTH"),
     appContext: OptionalMobileAppContextSchema,
   }),
@@ -213,11 +255,8 @@ const ResetPasswordSchema = z.object({
     .string()
     .min(1)
     .refine(validateIdentifier, { message: IDENTIFIER_ERROR }),
-  otp: z.string().length(6, "Код должен содержать 6 цифр"),
-  newPassword: z
-    .string()
-    .min(8, "Минимум 8 символов")
-    .regex(/^[a-zA-Z0-9]+$/, "Только латинские буквы и цифры"),
+  otp: z.string().regex(/^\d{6}$/, "Код должен содержать 6 цифр"),
+  newPassword: PasswordSchema,
 });
 
 const ProfileOtpSchema = z.object({
@@ -234,18 +273,19 @@ const VerifyProfileOtpSchema = z.object({
     .min(1)
     .refine(validateIdentifier, { message: IDENTIFIER_ERROR }),
   missingMethod: z.enum(["email", "phone"]),
-  otp: z.string().length(6, "Код должен содержать 6 цифр"),
+  otp: z.string().regex(/^\d{6}$/, "Код должен содержать 6 цифр"),
 });
 
 const ResendOtpSchema = z.preprocess(
-  (raw: any) => {
+  (raw: unknown) => {
     if (typeof raw !== "object" || raw === null) return raw;
+    const obj = raw as Record<string, unknown>;
     return {
-      ...raw,
-      identifier: (raw.identifier ?? raw.mobile ?? raw.phone ?? raw.email ?? "")
-        .toString()
-        .trim(),
-      context: raw.context ? String(raw.context).toUpperCase() : "AUTH",
+      ...obj,
+      identifier: String(
+        obj.identifier ?? obj.mobile ?? obj.phone ?? obj.email ?? "",
+      ).trim(),
+      context: obj.context ? String(obj.context).toUpperCase() : "AUTH",
     };
   },
   z.object({
@@ -291,9 +331,9 @@ const CompleteOAuthSchema = z.object({
 
 const ActivateRoleSchema = z.object({
   targetRole: z.enum(["CUSTOMER", "WORKER"]),
-  firstName: z.string().trim().min(2).optional(),
-  middleName: z.string().trim().nullable().optional(),
-  lastName: z.string().trim().min(2).optional(),
+  firstName: z.string().trim().min(2).max(80).optional(),
+  middleName: z.string().trim().max(80).nullable().optional(),
+  lastName: z.string().trim().min(2).max(80).optional(),
   termsAccepted: z.boolean().optional(),
 });
 
@@ -322,6 +362,17 @@ export default async function authRoutes(fastify: FastifyInstance) {
 
         const normalizedId = normalizeIdentifier(identifier);
         const isEmail = normalizedId.includes("@");
+
+        // Prevent SMS/Email pumping via repeated /register calls
+        const cooldownKey = `otp_cooldown:${normalizedId}`;
+        const remainingTtl = await redis.ttl(cooldownKey);
+        if (remainingTtl > 0) {
+          return reply.status(429).send({
+            error: `Повторная отправка кода возможна через ${remainingTtl} сек.`,
+            retryAfter: remainingTtl,
+          });
+        }
+
         const fullName = formatFullName(lastName, firstName, middleName);
         const hashedPassword = await bcrypt.hash(password, 10);
 
@@ -350,7 +401,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
               throw new Error("USER_ALREADY_EXISTS");
             }
 
-            // Case B: Verified user adding the second role (e.g. Customer -> Worker or Worker -> Customer)
+            // Case B: Verified user adding the second role (Customer <-> Worker)
             if (isVerified && !hasTargetRole) {
               if (existingUser.auth_status === "BLOCKED") {
                 if (existingRoles.includes("WORKER")) {
@@ -527,6 +578,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
 
         const redisOps: Promise<unknown>[] = [
           redis.set(otpKey, otp, "EX", OTP_TTL_SECONDS),
+          redis.set(cooldownKey, "1", "EX", RESEND_COOLDOWN_SECONDS),
           redis.del(`otp_attempts:${otpKey}`),
         ];
 
@@ -544,7 +596,27 @@ export default async function authRoutes(fastify: FastifyInstance) {
         }
 
         await Promise.all(redisOps);
-        await dispatchOTP(isEmail, normalizedId, otp);
+
+        try {
+          await dispatchOTP(isEmail, normalizedId, otp);
+        } catch (dispatchError) {
+          await redis.del(cooldownKey, otpKey);
+          throw dispatchError;
+        }
+
+        await logAuditEvent(
+          outcome.isRoleUpgrade
+            ? "USER_ROLE_UPGRADE_INITIATED"
+            : "USER_REGISTERED",
+          {
+            userId: outcome.userId,
+            role: outcome.role,
+            isRoleUpgrade: outcome.isRoleUpgrade,
+            authMethod: isEmail ? "EMAIL" : "MOBILE",
+            ...getAuditRequestMeta(req),
+            timestamp: new Date().toISOString(),
+          },
+        );
 
         return reply.status(201).send({
           message: outcome.isRoleUpgrade
@@ -558,7 +630,10 @@ export default async function authRoutes(fastify: FastifyInstance) {
         if (error instanceof z.ZodError) {
           return reply.status(400).send({ error: error.issues[0]?.message });
         }
-        if (error?.message === "USER_ALREADY_EXISTS") {
+        if (
+          error?.message === "USER_ALREADY_EXISTS" ||
+          error?.code === "23505"
+        ) {
           return reply.status(409).send({
             code: "USER_ALREADY_EXISTS",
             error:
@@ -598,6 +673,15 @@ export default async function authRoutes(fastify: FastifyInstance) {
         const normalizedId = normalizeIdentifier(identifier);
         const isEmail = normalizedId.includes("@");
 
+        const failKey = `login_fail:${normalizedId}`;
+        const lockoutRemaining = await getLoginLockoutRemaining(failKey);
+        if (lockoutRemaining > 0) {
+          return reply.status(429).send({
+            error: `Слишком много неудачных попыток входа. Попробуйте снова через ${Math.ceil(lockoutRemaining / 60)} мин.`,
+            retryAfter: lockoutRemaining,
+          });
+        }
+
         const user = await db
           .selectFrom("users")
           .leftJoin("customers", "users.id", "customers.user_id")
@@ -635,12 +719,14 @@ export default async function authRoutes(fastify: FastifyInstance) {
           .where("users.deleted_at", "is", null)
           .executeTakeFirst();
 
-        if (!user || !user.password) {
-          return reply.status(401).send({ error: "Неверный логин или пароль" });
-        }
+        // Always execute bcrypt.compare to equalize response timing
+        const passwordValid = await bcrypt.compare(
+          password,
+          user?.password ?? DUMMY_BCRYPT_HASH,
+        );
 
-        const validPassword = await bcrypt.compare(password, user.password);
-        if (!validPassword) {
+        if (!user || !user.password || !passwordValid) {
+          await recordFailedLogin(failKey);
           return reply.status(401).send({ error: "Неверный логин или пароль" });
         }
 
@@ -650,7 +736,6 @@ export default async function authRoutes(fastify: FastifyInstance) {
 
         const roles = getUserRoles(user);
 
-        // Determine target app context: explicit appContext/header preferred, else fallback to legacy primary role
         const targetRole: MobileAppContext | undefined =
           requestedAppContext ??
           (user.role === "CUSTOMER" || user.role === "WORKER"
@@ -664,7 +749,6 @@ export default async function authRoutes(fastify: FastifyInstance) {
           });
         }
 
-        // Enforce strict separation: Customer cannot log into Worker app and vice versa unless both roles are registered
         if (!roles.includes(targetRole)) {
           return reply.status(403).send({
             code: "ROLE_NOT_ENABLED",
@@ -685,19 +769,32 @@ export default async function authRoutes(fastify: FastifyInstance) {
           }
         }
 
+        // Valid credentials -> reset failed login counter
+        await redis.del(failKey);
+
         // Verify Phone / Email OTP if not yet verified
         const isVerified = isEmail
           ? user.email_verified !== null
           : user.mobile_verified !== null;
 
         if (!isVerified) {
-          const otp = generateOTP();
-          const otpKey = `otp:${normalizedId}`;
-          await Promise.all([
-            redis.set(otpKey, otp, "EX", OTP_TTL_SECONDS),
-            redis.del(`otp_attempts:${otpKey}`),
-          ]);
-          await dispatchOTP(isEmail, normalizedId, otp);
+          const cooldownKey = `otp_cooldown:${normalizedId}`;
+          const remainingTtl = await redis.ttl(cooldownKey);
+          if (remainingTtl <= 0) {
+            const otp = generateOTP();
+            const otpKey = `otp:${normalizedId}`;
+            await Promise.all([
+              redis.set(otpKey, otp, "EX", OTP_TTL_SECONDS),
+              redis.set(cooldownKey, "1", "EX", RESEND_COOLDOWN_SECONDS),
+              redis.del(`otp_attempts:${otpKey}`),
+            ]);
+            try {
+              await dispatchOTP(isEmail, normalizedId, otp);
+            } catch (dispatchError) {
+              await redis.del(cooldownKey, otpKey);
+              throw dispatchError;
+            }
+          }
 
           return reply.status(200).send({
             id: user.id,
@@ -711,6 +808,14 @@ export default async function authRoutes(fastify: FastifyInstance) {
           id: user.id,
           activeRole: targetRole,
           roles,
+        });
+
+        await logAuditEvent("USER_LOGIN", {
+          userId: user.id,
+          activeRole: targetRole,
+          authMethod: "PASSWORD",
+          ...getAuditRequestMeta(req),
+          timestamp: new Date().toISOString(),
         });
 
         const formattedName =
@@ -758,7 +863,6 @@ export default async function authRoutes(fastify: FastifyInstance) {
 
   // --------------------------------------------------------
   // ACTIVATE SECOND ROLE FOR AN ALREADY LOGGED-IN USER
-  // Allows a logged-in Customer to activate Worker (or vice versa)
   // --------------------------------------------------------
   fastify.post<{ Body: z.infer<typeof ActivateRoleSchema> }>(
     "/activate-role",
@@ -783,6 +887,22 @@ export default async function authRoutes(fastify: FastifyInstance) {
             throw new Error("ACCOUNT_DELETED");
 
           const existingRoles = getUserRoles(user);
+
+          if (user.auth_status === "BLOCKED") {
+            if (existingRoles.includes("WORKER")) {
+              const existingWorker = await tx
+                .selectFrom("workers")
+                .select(["moderation_status"])
+                .where("user_id", "=", userId)
+                .executeTakeFirst();
+              if (existingWorker?.moderation_status === "APPROVED") {
+                throw new Error("ACCOUNT_BLOCKED");
+              }
+            } else {
+              throw new Error("ACCOUNT_BLOCKED");
+            }
+          }
+
           const nextRoles = Array.from(
             new Set<UserRole>([...existingRoles, targetRole]),
           );
@@ -802,7 +922,6 @@ export default async function authRoutes(fastify: FastifyInstance) {
                   .executeTakeFirstOrThrow()
               : user;
 
-          // Pull fallback name fields from the opposite profile if not passed
           const customerRow = await tx
             .selectFrom("customers")
             .select(["first_name", "middle_name", "last_name"])
@@ -901,6 +1020,13 @@ export default async function authRoutes(fastify: FastifyInstance) {
           roles: result.roles,
         });
 
+        await logAuditEvent("USER_ROLE_ACTIVATED", {
+          userId: result.user.id,
+          activeRole: targetRole,
+          ...getAuditRequestMeta(req),
+          timestamp: new Date().toISOString(),
+        });
+
         return reply.status(200).send({
           message:
             targetRole === "WORKER"
@@ -930,6 +1056,9 @@ export default async function authRoutes(fastify: FastifyInstance) {
         if (error?.message === "USER_NOT_FOUND") {
           return reply.status(404).send({ error: "Пользователь не найден" });
         }
+        if (error?.message === "ACCOUNT_BLOCKED") {
+          return reply.status(403).send({ error: "Аккаунт заблокирован" });
+        }
         if (error?.message === "ACCOUNT_DELETED") {
           return reply.status(403).send({ error: "Аккаунт удален" });
         }
@@ -940,7 +1069,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
   );
 
   // --------------------------------------------------------
-  // ADMIN LOGIN
+  // ADMIN LOGIN (Password verified BEFORE role/status checks)
   // --------------------------------------------------------
   fastify.post<{ Body: z.infer<typeof AdminAuthSchema> }>(
     "/admin/login",
@@ -949,6 +1078,15 @@ export default async function authRoutes(fastify: FastifyInstance) {
         const { identifier, password } = AdminAuthSchema.parse(req.body);
         const normalizedId = normalizeIdentifier(identifier);
         const isEmail = normalizedId.includes("@");
+
+        const failKey = `admin_login_fail:${normalizedId}`;
+        const lockoutRemaining = await getLoginLockoutRemaining(failKey);
+        if (lockoutRemaining > 0) {
+          return reply.status(429).send({
+            error: `Слишком много неудачных попыток входа. Попробуйте снова через ${Math.ceil(lockoutRemaining / 60)} мин.`,
+            retryAfter: lockoutRemaining,
+          });
+        }
 
         const user = await db
           .selectFrom("users")
@@ -973,14 +1111,22 @@ export default async function authRoutes(fastify: FastifyInstance) {
           .where("users.deleted_at", "is", null)
           .executeTakeFirst();
 
-        if (!user || !user.password) {
+        // Verify password BEFORE inspecting role/status to prevent admin enumeration
+        const isPasswordValid = await bcrypt.compare(
+          password,
+          user?.password ?? DUMMY_BCRYPT_HASH,
+        );
+
+        if (!user || !user.password || !isPasswordValid) {
+          await recordFailedLogin(failKey);
           return reply.status(401).send({ error: "Неверный логин или пароль" });
         }
 
         const roles = getUserRoles(user);
         if (!roles.includes("ADMINISTRATOR")) {
+          await recordFailedLogin(failKey);
           req.log.warn(
-            { userId: user.id, roles },
+            { userId: user.id, ip: req.ip },
             "Unauthorized access attempt to Admin portal",
           );
           return reply.status(403).send({
@@ -994,23 +1140,30 @@ export default async function authRoutes(fastify: FastifyInstance) {
             .send({ error: "Аккаунт заблокирован или удален" });
         }
 
-        const isPasswordValid = await bcrypt.compare(password, user.password);
-        if (!isPasswordValid) {
-          return reply.status(401).send({ error: "Неверный логин или пароль" });
-        }
+        await redis.del(failKey);
 
         const isVerified = isEmail
           ? user.email_verified !== null
           : user.mobile_verified !== null;
 
         if (!isVerified) {
-          const otp = generateOTP();
-          const otpKey = `otp:${normalizedId}`;
-          await Promise.all([
-            redis.set(otpKey, otp, "EX", OTP_TTL_SECONDS),
-            redis.del(`otp_attempts:${otpKey}`),
-          ]);
-          await dispatchOTP(isEmail, normalizedId, otp);
+          const cooldownKey = `otp_cooldown:${normalizedId}`;
+          const remainingTtl = await redis.ttl(cooldownKey);
+          if (remainingTtl <= 0) {
+            const otp = generateOTP();
+            const otpKey = `otp:${normalizedId}`;
+            await Promise.all([
+              redis.set(otpKey, otp, "EX", OTP_TTL_SECONDS),
+              redis.set(cooldownKey, "1", "EX", RESEND_COOLDOWN_SECONDS),
+              redis.del(`otp_attempts:${otpKey}`),
+            ]);
+            try {
+              await dispatchOTP(isEmail, normalizedId, otp);
+            } catch (dispatchError) {
+              await redis.del(cooldownKey, otpKey);
+              throw dispatchError;
+            }
+          }
 
           return reply.status(200).send({
             id: user.id,
@@ -1023,6 +1176,14 @@ export default async function authRoutes(fastify: FastifyInstance) {
           id: user.id,
           activeRole: "ADMINISTRATOR",
           roles,
+        });
+
+        await logAuditEvent("ADMIN_LOGIN", {
+          userId: user.id,
+          activeRole: "ADMINISTRATOR",
+          authMethod: "PASSWORD",
+          ...getAuditRequestMeta(req),
+          timestamp: new Date().toISOString(),
         });
 
         return reply.status(200).send({
@@ -1109,11 +1270,21 @@ export default async function authRoutes(fastify: FastifyInstance) {
           return reply.status(200).send({ message: "Код подтвержден" });
         }
 
+        // Read pending upgrade before atomically consuming the OTP
         const pendingKey = `pending_role_upgrade:${normalizedId}`;
         const rawPending = await redis.get(pendingKey);
         const pendingUpgrade: PendingRoleUpgrade | null = rawPending
           ? (JSON.parse(rawPending) as PendingRoleUpgrade)
           : null;
+
+        // Atomic single-use consumption eliminates concurrent OTP replay
+        const consumed = await redis.del(redisKey);
+        if (consumed !== 1) {
+          return reply
+            .status(400)
+            .send({ error: "Неверный или просроченный код" });
+        }
+        await redis.del(attemptsKey, pendingKey);
 
         const nowIso = new Date().toISOString();
 
@@ -1132,12 +1303,14 @@ export default async function authRoutes(fastify: FastifyInstance) {
           }
 
           let roles = getUserRoles(existing);
+          let upgradedRole = false;
 
-          // Apply verified role upgrade (Customer -> Worker or Worker -> Customer)
+          // Apply verified role upgrade (Customer <-> Worker)
           if (pendingUpgrade && pendingUpgrade.userId === existing.id) {
             roles = Array.from(
               new Set<UserRole>([...roles, pendingUpgrade.targetRole]),
             );
+            upgradedRole = true;
 
             if (pendingUpgrade.targetRole === "CUSTOMER") {
               await tx
@@ -1229,16 +1402,31 @@ export default async function authRoutes(fastify: FastifyInstance) {
             roles,
             activeRole: targetRole,
             workerProfile,
+            upgradedRole,
           };
         });
-
-        await redis.del(redisKey, attemptsKey, pendingKey);
 
         const token = signAuthToken({
           id: verifiedOutcome.user.id,
           activeRole: verifiedOutcome.activeRole,
           roles: verifiedOutcome.roles,
         });
+
+        await logAuditEvent(
+          verifiedOutcome.upgradedRole
+            ? "USER_ROLE_ACTIVATED"
+            : context === "REGISTER"
+              ? "USER_REGISTRATION_VERIFIED"
+              : "USER_LOGIN",
+          {
+            userId: verifiedOutcome.user.id,
+            activeRole: verifiedOutcome.activeRole,
+            authMethod: "OTP",
+            otpContext: context,
+            ...getAuditRequestMeta(req),
+            timestamp: nowIso,
+          },
+        );
 
         const isWorkerSession = verifiedOutcome.activeRole === "WORKER";
         const workerModerationStatus =
@@ -1277,8 +1465,9 @@ export default async function authRoutes(fastify: FastifyInstance) {
         if (error instanceof z.ZodError) {
           const firstIssue =
             error.issues[0]?.message || "Ошибка валидации данных";
+          // Never log raw req.body (contains OTPs and PII)
           req.log.warn(
-            { issues: error.issues, body: req.body },
+            { issues: error.issues },
             "Verify OTP Validation Failed",
           );
           return reply.status(400).send({
@@ -1338,7 +1527,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
 
         const user = await db
           .selectFrom("users")
-          .select(["id", "name", "email", "mobile", "auth_status"])
+          .select(["id", "auth_status"])
           .where(isEmail ? "email" : "mobile", "=", normalizedId)
           .where("deleted_at", "is", null)
           .executeTakeFirst();
@@ -1347,6 +1536,9 @@ export default async function authRoutes(fastify: FastifyInstance) {
           return reply.status(404).send({
             error: "Пользователь с такими данными не найден",
           });
+        }
+        if (user.auth_status === "DELETED") {
+          return reply.status(403).send({ error: "Аккаунт удален" });
         }
 
         const otp = generateOTP();
@@ -1370,11 +1562,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
         }
 
         req.log.info(
-          {
-            identifier: normalizedId,
-            context,
-            channel: isEmail ? "email" : "sms",
-          },
+          { userId: user.id, context, channel: isEmail ? "email" : "sms" },
           "OTP resent successfully",
         );
 
@@ -1417,6 +1605,21 @@ export default async function authRoutes(fastify: FastifyInstance) {
         );
         const normalizedId = normalizeIdentifier(secondaryIdentifier);
 
+        const userCooldownKey = `profile_otp_cooldown:${userId}`;
+        const idCooldownKey = `otp_cooldown:${normalizedId}`;
+        const [userTtl, idTtl] = await Promise.all([
+          redis.ttl(userCooldownKey),
+          redis.ttl(idCooldownKey),
+        ]);
+        const remainingTtl = Math.max(userTtl, idTtl);
+
+        if (remainingTtl > 0) {
+          return reply.status(429).send({
+            error: `Повторная отправка возможна через ${remainingTtl} сек.`,
+            retryAfter: remainingTtl,
+          });
+        }
+
         const existingUser = await db
           .selectFrom("users")
           .select("id")
@@ -1440,10 +1643,17 @@ export default async function authRoutes(fastify: FastifyInstance) {
         const otpKey = `profile_otp:${userId}:${normalizedId}`;
         await Promise.all([
           redis.set(otpKey, otp, "EX", 300),
+          redis.set(userCooldownKey, "1", "EX", RESEND_COOLDOWN_SECONDS),
+          redis.set(idCooldownKey, "1", "EX", RESEND_COOLDOWN_SECONDS),
           redis.del(`otp_attempts:${otpKey}`),
         ]);
 
-        await dispatchOTP(missingMethod === "email", normalizedId, otp);
+        try {
+          await dispatchOTP(missingMethod === "email", normalizedId, otp);
+        } catch (dispatchError) {
+          await redis.del(otpKey, userCooldownKey, idCooldownKey);
+          throw dispatchError;
+        }
 
         return reply.status(200).send({ message: "Код отправлен" });
       } catch (error: any) {
@@ -1499,6 +1709,14 @@ export default async function authRoutes(fastify: FastifyInstance) {
             .send({ error: "Неверный или просроченный код" });
         }
 
+        const consumed = await redis.del(otpKey);
+        if (consumed !== 1) {
+          return reply
+            .status(400)
+            .send({ error: "Неверный или просроченный код" });
+        }
+        await redis.del(attemptsKey);
+
         const existingOwner = await db
           .selectFrom("users")
           .select("id")
@@ -1538,8 +1756,6 @@ export default async function authRoutes(fastify: FastifyInstance) {
           .where("id", "=", String(userId))
           .execute();
 
-        await redis.del(otpKey, attemptsKey);
-
         return reply.status(200).send({
           message: `${
             missingMethod === "email" ? "Email" : "Телефон"
@@ -1563,7 +1779,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
   );
 
   // --------------------------------------------------------
-  // FORGOT PASSWORD
+  // FORGOT PASSWORD (With Cooldown Protection)
   // --------------------------------------------------------
   fastify.post<{ Body: z.infer<typeof ForgotPasswordSchema> }>(
     "/forgot-password",
@@ -1572,6 +1788,15 @@ export default async function authRoutes(fastify: FastifyInstance) {
         const { identifier } = ForgotPasswordSchema.parse(req.body);
         const normalizedId = normalizeIdentifier(identifier);
         const isEmail = normalizedId.includes("@");
+
+        const cooldownKey = `otp_cooldown:${normalizedId}`;
+        const remainingTtl = await redis.ttl(cooldownKey);
+        if (remainingTtl > 0) {
+          return reply.status(429).send({
+            error: `Повторная отправка возможна через ${remainingTtl} сек.`,
+            retryAfter: remainingTtl,
+          });
+        }
 
         const user = await db
           .selectFrom("users")
@@ -1591,10 +1816,16 @@ export default async function authRoutes(fastify: FastifyInstance) {
         const resetKey = `reset_otp:${normalizedId}`;
         await Promise.all([
           redis.set(resetKey, otp, "EX", 300),
+          redis.set(cooldownKey, "1", "EX", RESEND_COOLDOWN_SECONDS),
           redis.del(`otp_attempts:${resetKey}`),
         ]);
 
-        await dispatchOTP(isEmail, normalizedId, otp);
+        try {
+          await dispatchOTP(isEmail, normalizedId, otp);
+        } catch (dispatchError) {
+          await redis.del(cooldownKey, resetKey);
+          throw dispatchError;
+        }
 
         return reply
           .status(200)
@@ -1612,7 +1843,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
   );
 
   // --------------------------------------------------------
-  // RESET PASSWORD
+  // RESET PASSWORD (Atomic OTP Consumption + Audit)
   // --------------------------------------------------------
   fastify.post<{ Body: z.infer<typeof ResetPasswordSchema> }>(
     "/reset-password",
@@ -1648,9 +1879,17 @@ export default async function authRoutes(fastify: FastifyInstance) {
             .send({ error: "Сессия сброса истекла или код неверен" });
         }
 
+        const consumed = await redis.del(resetKey);
+        if (consumed !== 1) {
+          return reply
+            .status(400)
+            .send({ error: "Сессия сброса истекла или код неверен" });
+        }
+        await redis.del(attemptsKey);
+
         const hashedPassword = await bcrypt.hash(newPassword, 10);
 
-        await db
+        const updated = await db
           .updateTable("users")
           .set({
             password: hashedPassword,
@@ -1658,9 +1897,24 @@ export default async function authRoutes(fastify: FastifyInstance) {
           })
           .where(isEmail ? "email" : "mobile", "=", normalizedId)
           .where("deleted_at", "is", null)
-          .execute();
+          .where("auth_status", "!=", "DELETED")
+          .returning(["id"])
+          .executeTakeFirst();
 
-        await redis.del(resetKey, attemptsKey);
+        if (!updated) {
+          return reply.status(404).send({ error: "Пользователь не найден" });
+        }
+
+        await redis.del(
+          `login_fail:${normalizedId}`,
+          `admin_login_fail:${normalizedId}`,
+        );
+
+        await logAuditEvent("USER_PASSWORD_RESET", {
+          userId: updated.id,
+          ...getAuditRequestMeta(req),
+          timestamp: new Date().toISOString(),
+        });
 
         return reply.status(200).send({ message: "Пароль успешно изменен" });
       } catch (error: any) {
@@ -1677,8 +1931,6 @@ export default async function authRoutes(fastify: FastifyInstance) {
 
   // --------------------------------------------------------
   // OAUTH LOGIN / REGISTER (YANDEX ID, VK ID, MAIL.RU)
-  // Respects users.roles so dual-role users can log into Customer app
-  // while Worker-only users cannot enter Customer app without Customer role
   // --------------------------------------------------------
   fastify.post<{ Body: z.infer<typeof OAuthExchangeSchema> }>(
     "/oauth/exchange",
@@ -1692,7 +1944,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
         const oauth = await exchangeOAuthCode(oauthPayload);
         const nowIso = new Date().toISOString();
 
-        const user = await db.transaction().execute(async (trx) => {
+        const txResult = await db.transaction().execute(async (trx) => {
           const existingAccount = await trx
             .selectFrom("accounts")
             .select(["id", "user_id", "refresh_token"])
@@ -1706,6 +1958,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
                 .selectAll()
                 .where("id", "=", existingAccount.user_id)
                 .where("deleted_at", "is", null)
+                .forUpdate()
                 .executeTakeFirst()
             : undefined;
 
@@ -1715,6 +1968,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
               .selectAll()
               .where("mobile", "=", oauth.mobile)
               .where("deleted_at", "is", null)
+              .forUpdate()
               .executeTakeFirst();
           }
 
@@ -1724,6 +1978,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
               .selectAll()
               .where("email", "=", oauth.email)
               .where("deleted_at", "is", null)
+              .forUpdate()
               .executeTakeFirst();
           }
 
@@ -1763,7 +2018,6 @@ export default async function authRoutes(fastify: FastifyInstance) {
               .execute();
           };
 
-          // Existing user: strictly verify they hold targetRole in users.roles
           if (matchedUser) {
             if (matchedUser.auth_status === "DELETED") {
               throw new Error("ACCOUNT_DELETED");
@@ -1779,18 +2033,33 @@ export default async function authRoutes(fastify: FastifyInstance) {
 
             await upsertAccountRow(matchedUser.id);
 
+            // Prevent pre-hijacking: if an attacker pre-registered an unverified PENDING
+            // account with this email/phone + their own password, wipe that password
+            const claimedUnverifiedPending =
+              !existingAccount &&
+              matchedUser.auth_status === "PENDING" &&
+              ((oauth.email &&
+                matchedUser.email === oauth.email &&
+                matchedUser.email_verified === null) ||
+                (oauth.mobile &&
+                  matchedUser.mobile === oauth.mobile &&
+                  matchedUser.mobile_verified === null));
+
             const hasMobile = Boolean(matchedUser.mobile || oauth.mobile);
             const hasTerms = Boolean(
               matchedUser.terms_accepted || oauthPayload.termsAccepted,
             );
 
-            return await trx
+            const updatedUser = await trx
               .updateTable("users")
               .set({
                 email: matchedUser.email ?? oauth.email,
                 mobile: matchedUser.mobile ?? oauth.mobile,
                 name: matchedUser.name ?? oauth.fullName,
                 image: matchedUser.image ?? oauth.avatarUrl,
+                ...(claimedUnverifiedPending
+                  ? { password: null, auth_provider: oauth.providerKey }
+                  : {}),
                 email_verified:
                   matchedUser.email_verified ??
                   (oauth.emailVerified ? nowIso : null),
@@ -1806,6 +2075,8 @@ export default async function authRoutes(fastify: FastifyInstance) {
               .where("id", "=", matchedUser.id)
               .returningAll()
               .executeTakeFirstOrThrow();
+
+            return { user: updatedUser, isNewUser: false };
           }
 
           // New Customer via OAuth (Worker registration requires onboarding form)
@@ -1858,15 +2129,28 @@ export default async function authRoutes(fastify: FastifyInstance) {
 
           await upsertAccountRow(createdUser.id);
 
-          return createdUser;
+          return { user: createdUser, isNewUser: true };
         });
 
+        const { user, isNewUser } = txResult;
         const roles = getUserRoles(user);
         const token = signAuthToken({
           id: user.id,
           activeRole: targetRole,
           roles,
         });
+
+        await logAuditEvent(
+          isNewUser ? "USER_OAUTH_REGISTERED" : "USER_OAUTH_LOGIN",
+          {
+            userId: user.id,
+            activeRole: targetRole,
+            authMethod: oauthPayload.provider,
+            provider: oauth.providerKey,
+            ...getAuditRequestMeta(req),
+            timestamp: nowIso,
+          },
+        );
 
         return reply.status(200).send({
           message: "Успешный вход",
@@ -1893,6 +2177,11 @@ export default async function authRoutes(fastify: FastifyInstance) {
           return reply.status(400).send({
             error: error.issues[0]?.message || "Ошибка валидации данных",
             details: error.issues,
+          });
+        }
+        if (error?.code === "23505") {
+          return reply.status(409).send({
+            error: "Аккаунт с этими данными уже существует. Повторите вход.",
           });
         }
         if (
@@ -1949,13 +2238,26 @@ export default async function authRoutes(fastify: FastifyInstance) {
 
         const currentUser = await db
           .selectFrom("users")
-          .select(["id", "role", "roles", "mobile", "mobile_verified"])
+          .select([
+            "id",
+            "role",
+            "roles",
+            "auth_status",
+            "mobile",
+            "mobile_verified",
+          ])
           .where("id", "=", userId)
           .where("deleted_at", "is", null)
           .executeTakeFirst();
 
         if (!currentUser) {
           return reply.status(404).send({ error: "Пользователь не найден" });
+        }
+        if (currentUser.auth_status === "DELETED") {
+          return reply.status(403).send({ error: "Аккаунт удален" });
+        }
+        if (currentUser.auth_status === "BLOCKED") {
+          return reply.status(403).send({ error: "Аккаунт заблокирован" });
         }
         if (!getUserRoles(currentUser).includes("CUSTOMER")) {
           return reply.status(403).send({ error: "Доступ запрещен" });
@@ -1993,10 +2295,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
           throw dispatchError;
         }
 
-        req.log.info(
-          { userId, mobile: normalizedMobile },
-          "OAuth phone verification OTP sent",
-        );
+        req.log.info({ userId }, "OAuth phone verification OTP sent");
 
         return reply.status(200).send({
           message: "Код подтверждения отправлен по SMS",
@@ -2038,6 +2337,12 @@ export default async function authRoutes(fastify: FastifyInstance) {
         if (!currentUser) {
           return reply.status(404).send({ error: "Пользователь не найден" });
         }
+        if (currentUser.auth_status === "DELETED") {
+          return reply.status(403).send({ error: "Аккаунт удален" });
+        }
+        if (currentUser.auth_status === "BLOCKED") {
+          return reply.status(403).send({ error: "Аккаунт заблокирован" });
+        }
         if (!getUserRoles(currentUser).includes("CUSTOMER")) {
           return reply.status(403).send({ error: "Доступ запрещен" });
         }
@@ -2063,8 +2368,6 @@ export default async function authRoutes(fastify: FastifyInstance) {
         const nowIso = new Date().toISOString();
         let finalMobile = currentUser.mobile;
         let finalMobileVerified = currentUser.mobile_verified;
-        let otpKeyToDelete: string | null = null;
-        let attemptsKeyToDelete: string | null = null;
 
         if (needsPhoneVerification) {
           if (!normalizedInputMobile) {
@@ -2119,10 +2422,16 @@ export default async function authRoutes(fastify: FastifyInstance) {
             });
           }
 
+          const consumed = await redis.del(otpKey);
+          if (consumed !== 1) {
+            return reply
+              .status(400)
+              .send({ error: "Неверный или просроченный код" });
+          }
+          await redis.del(attemptsKey);
+
           finalMobile = normalizedInputMobile;
           finalMobileVerified = nowIso;
-          otpKeyToDelete = otpKey;
-          attemptsKeyToDelete = attemptsKey;
         }
 
         const updatedUser = await db
@@ -2141,9 +2450,12 @@ export default async function authRoutes(fastify: FastifyInstance) {
 
         await markOAuthCompletedInCache(userId);
 
-        if (otpKeyToDelete && attemptsKeyToDelete) {
-          await redis.del(otpKeyToDelete, attemptsKeyToDelete);
-        }
+        await logAuditEvent("USER_OAUTH_ONBOARDING_COMPLETED", {
+          userId: updatedUser.id,
+          activeRole: "CUSTOMER",
+          ...getAuditRequestMeta(req),
+          timestamp: nowIso,
+        });
 
         const roles = getUserRoles(updatedUser);
 

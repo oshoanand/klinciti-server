@@ -1,4 +1,5 @@
 import { db } from "../db/index.js";
+import { formatClientDeviceLabel } from "../utils/client-device.js";
 
 export type AuditTone =
   | "success"
@@ -34,6 +35,38 @@ interface AuditEventMeta {
 // Adding a new event here updates Admin / Customer / Worker apps immediately.
 // ============================================================================
 export const AUDIT_EVENT_CATALOG = {
+  // Authentication & Devices
+  USER_REGISTERED: { title: "Регистрация нового аккаунта", tone: "info" },
+  USER_REGISTRATION_VERIFIED: {
+    title: "Регистрация подтверждена (OTP)",
+    tone: "success",
+  },
+  USER_ROLE_UPGRADE_INITIATED: {
+    title: "Запрошено подключение второй роли",
+    tone: "info",
+  },
+  USER_ROLE_ACTIVATED: {
+    title: "Активирована дополнительная роль",
+    tone: "success",
+  },
+  USER_LOGIN: { title: "Вход в приложение", tone: "neutral" },
+  USER_OAUTH_REGISTERED: {
+    title: "Регистрация через внешний сервис (OAuth)",
+    tone: "info",
+  },
+  USER_OAUTH_LOGIN: {
+    title: "Вход через внешний сервис (OAuth)",
+    tone: "neutral",
+  },
+  USER_OAUTH_ONBOARDING_COMPLETED: {
+    title: "Завершена настройка OAuth-профиля",
+    tone: "success",
+  },
+  USER_PASSWORD_RESET: {
+    title: "Пароль сброшен пользователем",
+    tone: "warning",
+  },
+  ADMIN_LOGIN: { title: "Вход администратора", tone: "accent" },
   // Job Lifecycle
   JOB_CREATED: { title: "Заказ создан клиентом", tone: "neutral" },
   JOB_CREATED_BY_CUSTOMER: { title: "Заказ создан клиентом", tone: "neutral" },
@@ -271,15 +304,20 @@ function formatRublesFromPayload(
     payload.agreedBudget ??
     payload.refundAmount ??
     payload.amountRub ??
-    payload.amount;
+    payload.amount ??
+    payload.budget;
   if (rub !== undefined && rub !== null && String(rub).trim() !== "") {
     const n = Number(rub);
-    if (Number.isFinite(n)) {
+    // Ignore 0 so negotiable jobs (budget: 0) don't render "Сумма: 0 ₽"
+    if (Number.isFinite(n) && n > 0) {
       return `${Number.isInteger(n) ? n.toFixed(0) : n.toFixed(2)} ₽`;
     }
   }
 
-  const kopeksRaw = payload.amountKopeks ?? payload.refundAmountKopeks;
+  const kopeksRaw =
+    payload.amountKopeks ??
+    payload.refundAmountKopeks ??
+    payload.totalAmountKopeks;
   if (kopeksRaw !== undefined && kopeksRaw !== null) {
     const k = Number(kopeksRaw);
     if (Number.isFinite(k) && k > 0) {
@@ -377,6 +415,45 @@ function buildDetailLines(
     });
   }
 
+  const ROLE_RU: Record<string, string> = {
+    CUSTOMER: "Клиент",
+    WORKER: "Исполнитель",
+    ADMINISTRATOR: "Администратор",
+  };
+  const AUTH_METHOD_RU: Record<string, string> = {
+    PASSWORD: "Пароль",
+    OTP: "Код подтверждения (OTP)",
+    MOBILE: "Телефон (SMS)",
+    EMAIL: "Email",
+    YANDEX: "Яндекс ID",
+    VK: "VK ID",
+    MAIL_RU: "Mail.ru",
+  };
+
+  const roleKey = String(
+    payload.activeRole ?? payload.role ?? "",
+  ).toUpperCase();
+  if (roleKey && ROLE_RU[roleKey]) {
+    lines.push({ label: "Роль", value: ROLE_RU[roleKey] });
+  }
+
+  const authMethodKey = String(payload.authMethod ?? "").toUpperCase();
+  if (authMethodKey && AUTH_METHOD_RU[authMethodKey]) {
+    lines.push({ label: "Способ", value: AUTH_METHOD_RU[authMethodKey] });
+  }
+
+  if (typeof payload.ip === "string" && payload.ip.trim().length > 0) {
+    lines.push({ label: "IP-адрес", value: payload.ip.trim() });
+  }
+
+  const deviceLabel = formatClientDeviceLabel(payload.device);
+  if (deviceLabel) {
+    lines.push({
+      label: "Устройство",
+      value: deviceLabel,
+    });
+  }
+
   return lines;
 }
 
@@ -418,7 +495,11 @@ export function presentAuditLog(row: {
   let tone: AuditTone = meta?.tone ?? "neutral";
   if (key === "JOB_STATUS_CHANGED_BY_ADMIN" && newStatus) {
     if (newStatus === "COMPLETED") tone = "success";
-    else if (newStatus === "CANCELLED" || newStatus === "REFUSED")
+    else if (
+      newStatus === "CANCELLED" ||
+      newStatus === "CANCELED" ||
+      newStatus === "REFUSED"
+    )
       tone = "danger";
     else if (newStatus === "DISPUTED") tone = "warning";
     else if (newStatus === "ACCEPTED") tone = "info";

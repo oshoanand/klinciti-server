@@ -13,6 +13,15 @@ export type BigIntColumn = ColumnType<
   number | string | bigint
 >;
 
+export interface JobClientMeta {
+  platform: "android" | "ios" | "web" | "unknown";
+  model?: string;
+  osVersion?: string;
+  appVersion?: string;
+  appContext?: string;
+  userAgent?: string;
+}
+
 /** PostgreSQL BIGINT with a DB DEFAULT (optional on INSERT) */
 export type BigIntDefaultColumn = ColumnType<
   string,
@@ -408,6 +417,11 @@ export interface JobsTable {
   updated_at: Timestamp;
   completed_at: NullableTimestamp;
   last_broadcast_at: NullableTimestamp;
+  client_meta: ColumnType<
+    JobClientMeta | null,
+    string | null | undefined,
+    string | null | undefined
+  >;
 }
 
 export interface ReviewSettingsTable {

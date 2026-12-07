@@ -11,6 +11,7 @@ import { auditStreamConsumer } from "./workers/audit-stream-consumer.js";
 import { commissionNotificationConsumer } from "./workers/commission-notification-consumer.js";
 import { commissionReminderSweeper } from "./workers/commission-reminder-job.js";
 import { fcmStreamConsumer } from "./workers/fcm-stream-consumer.js";
+import { registerClientDeviceHook } from "./utils/client-device.js";
 
 // Routes
 import adminFCMBroadcastRoutes from "./routes/admin-broadcast.js";
@@ -67,6 +68,17 @@ async function buildServer() {
   );
 
   // 2. Register CORS (`true` reflects request Origin safely when credentials: true)
+  // const corsOrigin = process.env.CORS_ORIGINS
+  //   ? process.env.CORS_ORIGINS.split(",").map((s) => s.trim())
+  //   : true;
+
+  // await fastify.register(cors, {
+  //   origin: corsOrigin,
+  //   methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+  //   credentials: true,
+  // });
+
+  // 2. Register CORS (`true` reflects request Origin safely when credentials: true)
   const corsOrigin = process.env.CORS_ORIGINS
     ? process.env.CORS_ORIGINS.split(",").map((s) => s.trim())
     : true;
@@ -74,8 +86,23 @@ async function buildServer() {
   await fastify.register(cors, {
     origin: corsOrigin,
     methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+    allowedHeaders: [
+      "Accept",
+      "Origin",
+      "Content-Type",
+      "Authorization",
+      "X-Requested-With",
+      "X-App-Context",
+      "X-App-Platform",
+      "X-Device-OS",
+      "X-Device-Model",
+      "X-App-Version",
+    ],
     credentials: true,
   });
+
+  // 2b. Extract & sanitize mobile OS / model / app version headers on every request
+  registerClientDeviceHook(fastify);
 
   // 3. Initialize Infrastructure Connections
   await connectRedis();

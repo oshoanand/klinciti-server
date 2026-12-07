@@ -20,6 +20,7 @@ import {
   cashSettingsService,
   type PlatformCashConfig,
 } from "../services/cash-settings.service.js";
+import { toAuditDevicePayload } from "../utils/client-device.js";
 import { sendPaidJobReviewPrompts } from "../services/review.service.js";
 
 class HttpError extends Error {
@@ -398,6 +399,7 @@ export default async function jobRoutes(fastify: FastifyInstance) {
         try {
           const userId = String(req.userId!);
           const body = CreateJobSchema.parse(req.body);
+          const devicePayload = toAuditDevicePayload(req.clientDevice);
 
           const financials = await computeFinancials(
             body.budget,
@@ -420,6 +422,7 @@ export default async function jobRoutes(fastify: FastifyInstance) {
               status: "PENDING",
               payment_status: "PENDING",
               timing: body.timing,
+              client_meta: devicePayload ? JSON.stringify(devicePayload) : null,
             })
             .returningAll()
             .executeTakeFirstOrThrow();
@@ -430,28 +433,37 @@ export default async function jobRoutes(fastify: FastifyInstance) {
             jobId: newJob.id,
             customerId: userId,
             budget: newJob.budget,
-            totalAmountKopeks: Number(newJob.total_amount_kopeks),
+            totalAmountKopeks: Number(newJob.total_amount_kopeks ?? 0),
             city: newJob.city,
             categoryId: newJob.category_id,
+            ...(devicePayload ? { device: devicePayload } : {}),
             timestamp: new Date().toISOString(),
           });
 
           try {
             const categoryIds = Array.from(
               new Set([body.categoryId, ...body.subcategoryIds]),
-            );
-            const cats = await db
-              .selectFrom("categories")
-              .select("name")
-              .where("id", "in", categoryIds)
-              .execute();
+            ).filter(Boolean);
+
+            const cats =
+              categoryIds.length > 0
+                ? await db
+                    .selectFrom("categories")
+                    .select("name")
+                    .where("id", "in", categoryIds)
+                    .execute()
+                : [];
 
             const serviceNames = cats.map((c) => c.name).join(", ");
+            const budgetLabel =
+              body.budget && body.budget > 0
+                ? `${body.budget} ₽`
+                : "Договорной";
 
             await Promise.allSettled([
               notifyAdmins({
                 title: "Новая заявка",
-                body: `Услуги: ${serviceNames}. Бюджет: ${body.budget || "Договорной"} руб.`,
+                body: `Услуги: ${serviceNames || "Не указаны"}. Бюджет: ${budgetLabel}.`,
                 type: "SYSTEM",
                 data: { jobId: newJob.id, type: "JOB" },
               }),
