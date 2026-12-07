@@ -113,41 +113,71 @@ const Step3IdentitySchema = z.object({
   ),
 });
 
-const Step4FinancialSchema = z.object({
-  taxId: z.preprocess(
-    (val) =>
-      val === null || val === undefined || String(val).trim() === ""
-        ? undefined
-        : String(val).trim(),
-    z
-      .string()
-      .regex(/^\d{10}(\d{2})?$/, "ИНН должен содержать 10 или 12 цифр")
-      .optional(),
-  ),
-  payoutDetails: z.preprocess(
-    (val) =>
-      val === null || val === undefined || String(val).trim() === ""
-        ? undefined
-        : String(val).trim(),
-    z.string().max(500, "Слишком длинное описание реквизитов").optional(),
-  ),
-  bankName: z.string().min(2, "Укажите название банка").optional().nullable(),
-  bankBik: z
-    .string()
-    .length(9, "БИК должен содержать ровно 9 цифр")
-    .optional()
-    .nullable(),
-  checkingAccount: z
-    .string()
-    .length(20, "Расчетный счет должен содержать 20 цифр")
-    .optional()
-    .nullable(),
-  correspondentAccount: z
-    .string()
-    .length(20, "Корреспондентский счет должен содержать 20 цифр")
-    .optional()
-    .nullable(),
-});
+// Helper for strict Russian digit strings (9-digit BIK, 20-digit accounts)
+const optionalTrimmedString = z.preprocess((val) => {
+  if (typeof val !== "string") return val;
+  const trimmed = val.trim();
+  return trimmed.length === 0 ? undefined : trimmed;
+}, z.string().optional());
+
+export const Step4FinancialSchema = z
+  .object({
+    skip: z.boolean().optional().default(false),
+    taxId: optionalTrimmedString,
+    payoutDetails: optionalTrimmedString,
+    bankName: optionalTrimmedString,
+    bankBik: optionalTrimmedString,
+    checkingAccount: optionalTrimmedString,
+    correspondentAccount: optionalTrimmedString,
+  })
+  .superRefine((data, ctx) => {
+    const hasAnyBankField = Boolean(
+      data.bankName ||
+      data.bankBik ||
+      data.checkingAccount ||
+      data.correspondentAccount,
+    );
+
+    // Optional during onboarding: skip: true or completely empty payload is valid
+    if (data.skip || !hasAnyBankField) return;
+
+    // If the worker started entering bank details, require all 4 fields to be valid
+    if (
+      !data.bankName ||
+      data.bankName.length < 2 ||
+      data.bankName.length > 160
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["bankName"],
+        message: "Укажите корректное название банка",
+      });
+    }
+    if (!data.bankBik || !/^\d{9}$/.test(data.bankBik)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["bankBik"],
+        message: "БИК должен содержать ровно 9 цифр",
+      });
+    }
+    if (!data.checkingAccount || !/^\d{20}$/.test(data.checkingAccount)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["checkingAccount"],
+        message: "Номер счёта должен содержать ровно 20 цифр",
+      });
+    }
+    if (
+      !data.correspondentAccount ||
+      !/^\d{20}$/.test(data.correspondentAccount)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["correspondentAccount"],
+        message: "Корр. счёт должен содержать ровно 20 цифр",
+      });
+    }
+  });
 
 const UpdateProfileSchema = z.object({
   firstName: z.string().trim().min(1).optional(),
@@ -276,6 +306,14 @@ function normalizeContactTarget(
   }
   return digits;
 }
+
+const getAuthenticatedUserId = (req: FastifyRequest): string =>
+  typeof req.userId === "string" || typeof req.userId === "number"
+    ? String(req.userId).trim()
+    : "";
+
+const hasText = (val: string | null | undefined): boolean =>
+  typeof val === "string" && val.trim().length > 0;
 
 export default async function workerRoutes(fastify: FastifyInstance) {
   // ========================================================
@@ -568,87 +606,105 @@ export default async function workerRoutes(fastify: FastifyInstance) {
       "/onboarding/status",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
-          const userId = String(req.userId);
+          const userId =
+            typeof req.userId === "string" || typeof req.userId === "number"
+              ? String(req.userId).trim()
+              : "";
 
-          const worker = await db
-            .selectFrom("workers")
+          if (!userId) {
+            return reply.status(401).send({ error: "Необходима авторизация" });
+          }
+
+          const row = await db
+            .selectFrom("users")
+            .leftJoin("workers", "workers.user_id", "users.id")
             .select([
-              "city",
-              "address",
-              "experience",
-              "description",
-              "passport_number",
-              "id_document_front_url",
-              "selfie_with_id_url",
-              "tax_id",
-              "payout_details",
-              "moderation_status",
-              "onboarding_completed",
-              "rejection_reason",
+              "users.id as user_id",
+              "users.auth_status as auth_status",
+              "workers.user_id as worker_user_id",
+              "workers.city",
+              "workers.address",
+              "workers.experience",
+              "workers.passport_number",
+              "workers.id_document_front_url",
+              "workers.selfie_with_id_url",
+              "workers.moderation_status",
+              "workers.onboarding_completed",
+              "workers.rejection_reason",
             ])
-            .where("user_id", "=", userId)
+            .where("users.id", "=", userId)
             .executeTakeFirst();
 
-          if (!worker) {
+          if (!row) {
+            return reply.status(403).send({
+              code: "ACCOUNT_DELETED",
+              error: "Аккаунт не найден или удалён",
+            });
+          }
+
+          const authStatus = String(row.auth_status ?? "PENDING")
+            .trim()
+            .toUpperCase();
+
+          reply.header("Cache-Control", "no-store");
+
+          if (!row.worker_user_id) {
             return reply.status(200).send({
               currentStep: 2,
               onboardingStep: 2,
               onboardingCompleted: false,
               moderationStatus: "INCOMPLETE",
+              authStatus,
               rejectionReason: null,
             });
           }
 
-          const step2Done = Boolean(
-            worker.city &&
-            worker.city.trim().length > 0 &&
-            worker.address &&
-            worker.address.trim().length > 0 &&
-            worker.experience &&
-            worker.experience.trim().length > 0,
-          );
+          const hasText = (val: string | null | undefined): boolean =>
+            typeof val === "string" && val.trim().length > 0;
 
-          const step3Done = Boolean(
-            worker.passport_number &&
-            worker.passport_number.trim().length > 0 &&
-            worker.id_document_front_url &&
-            worker.id_document_front_url.trim().length > 0 &&
-            worker.selfie_with_id_url &&
-            worker.selfie_with_id_url.trim().length > 0,
-          );
+          const step2Done =
+            hasText(row.city) &&
+            hasText(row.address) &&
+            hasText(row.experience);
 
-          let currentStep = 2;
-          if (step2Done) currentStep = 3;
-          if (step2Done && step3Done) currentStep = 4;
+          const step3Done =
+            hasText(row.passport_number) &&
+            hasText(row.id_document_front_url) &&
+            hasText(row.selfie_with_id_url);
 
-          let moderationStatus: string =
-            worker.moderation_status || "INCOMPLETE";
-          if (!step2Done || !step3Done) {
-            if (
-              moderationStatus !== "REJECTED" &&
-              moderationStatus !== "APPROVED"
-            ) {
-              moderationStatus = "INCOMPLETE";
-            }
-          } else if (
-            moderationStatus === "PENDING" ||
-            moderationStatus === "APPROVED"
+          let moderationStatus = String(row.moderation_status ?? "INCOMPLETE")
+            .trim()
+            .toUpperCase();
+
+          if (
+            (!step2Done || !step3Done) &&
+            moderationStatus !== "REJECTED" &&
+            moderationStatus !== "APPROVED"
           ) {
-            currentStep = 5;
+            moderationStatus = "INCOMPLETE";
           }
 
-          const onboardingCompleted = Boolean(
-            worker.onboarding_completed ||
+          let currentStep = 2;
+          if (moderationStatus === "APPROVED") {
+            currentStep = 5;
+          } else if (step2Done && step3Done) {
+            currentStep = moderationStatus === "PENDING" ? 5 : 4;
+          } else if (step2Done) {
+            currentStep = 3;
+          }
+
+          const onboardingCompleted =
+            moderationStatus === "APPROVED" ||
             moderationStatus === "PENDING" ||
-            moderationStatus === "APPROVED",
-          );
+            (Boolean(row.onboarding_completed) && step2Done && step3Done);
 
           return reply.status(200).send({
             currentStep,
             onboardingStep: currentStep,
             onboardingCompleted,
             moderationStatus,
-            rejectionReason: worker.rejection_reason ?? null,
+            authStatus,
+            rejectionReason: row.rejection_reason ?? null,
           });
         } catch (error: unknown) {
           req.log.error(error, "Get Onboarding Status Error");
@@ -664,7 +720,11 @@ export default async function workerRoutes(fastify: FastifyInstance) {
       "/onboarding/step-2",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
-          const userId = String(req.userId);
+          const userId = getAuthenticatedUserId(req);
+          if (!userId) {
+            return reply.status(401).send({ error: "Необходима авторизация" });
+          }
+
           const data = Step2ProfessionalSchema.parse(req.body);
           const uniqueCategoryIds = Array.from(new Set(data.categoryIds));
 
@@ -677,22 +737,22 @@ export default async function workerRoutes(fastify: FastifyInstance) {
 
             const workerPayload = {
               legal_type: data.legalType,
-              inn: data.inn,
+              inn: data.inn.trim(),
               company_name:
                 data.legalType !== "SELF_EMPLOYED"
-                  ? (data.companyName ?? null)
+                  ? (data.companyName?.trim() ?? null)
                   : null,
-              city: data.city,
-              address: data.address ?? null,
+              city: data.city.trim(),
+              address: data.address?.trim() ?? null,
               has_vehicle: data.hasVehicle,
               vehicle_model: data.hasVehicle
-                ? (data.vehicleModel ?? null)
+                ? (data.vehicleModel?.trim() ?? null)
                 : null,
               vehicle_number: data.hasVehicle
-                ? (data.vehicleNumber?.toUpperCase() ?? null)
+                ? (data.vehicleNumber?.trim().toUpperCase() ?? null)
                 : null,
-              experience: data.experience,
-              description: data.description ?? null,
+              experience: data.experience.trim(),
+              description: data.description?.trim() ?? null,
             };
 
             if (existingWorker) {
@@ -735,7 +795,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
 
           return reply
             .status(200)
-            .send({ message: "Шаг 2 успешно сохранен", nextStep: 3 });
+            .send({ message: "Шаг 2 успешно сохранён", nextStep: 3 });
         } catch (error: unknown) {
           if (error instanceof z.ZodError) {
             req.log.warn(
@@ -745,6 +805,11 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             return reply.status(400).send({
               error: error.issues[0]?.message || "Ошибка проверки данных",
               details: error.issues,
+            });
+          }
+          if ((error as { code?: string })?.code === "23503") {
+            return reply.status(400).send({
+              error: "Выбрана несуществующая категория услуг",
             });
           }
           req.log.error(error, "Worker Onboarding Step 2 Error");
@@ -760,37 +825,63 @@ export default async function workerRoutes(fastify: FastifyInstance) {
       "/onboarding/step-3",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
-          const userId = String(req.userId);
+          const userId = getAuthenticatedUserId(req);
+          if (!userId) {
+            return reply.status(401).send({ error: "Необходима авторизация" });
+          }
+
           const data = Step3IdentitySchema.parse(req.body);
+
+          const parsedDob = new Date(data.dateOfBirth);
+          if (Number.isNaN(parsedDob.getTime())) {
+            return reply
+              .status(400)
+              .send({ error: "Некорректная дата рождения" });
+          }
+          const cutoff18 = new Date();
+          cutoff18.setFullYear(cutoff18.getFullYear() - 18);
+          if (parsedDob > cutoff18) {
+            return reply.status(400).send({
+              error: "Исполнитель должен быть старше 18 лет",
+            });
+          }
 
           const existingWorker = await db
             .selectFrom("workers")
-            .select(["moderation_status"])
+            .select(["user_id", "moderation_status"])
             .where("user_id", "=", userId)
             .executeTakeFirst();
 
+          if (!existingWorker) {
+            return reply.status(400).send({
+              error: "Сначала заполните данные профиля на шаге 2",
+            });
+          }
+
           const nextModStatus =
-            existingWorker?.moderation_status === "APPROVED"
+            existingWorker.moderation_status === "APPROVED"
               ? "APPROVED"
               : "INCOMPLETE";
 
           await db
             .updateTable("workers")
             .set({
-              date_of_birth: new Date(data.dateOfBirth),
-              passport_number: data.passportNumber,
-              id_document_front_url: data.idDocumentFrontUrl,
-              id_document_back_url: data.idDocumentBackUrl ?? null,
-              selfie_with_id_url: data.selfieWithIdUrl,
-              drivers_license_url: data.driversLicenseUrl ?? null,
+              date_of_birth: parsedDob,
+              passport_number: data.passportNumber.trim(),
+              id_document_front_url: data.idDocumentFrontUrl.trim(),
+              id_document_back_url: data.idDocumentBackUrl?.trim() ?? null,
+              selfie_with_id_url: data.selfieWithIdUrl.trim(),
+              drivers_license_url: data.driversLicenseUrl?.trim() ?? null,
               moderation_status: nextModStatus,
             })
             .where("user_id", "=", userId)
             .execute();
 
+          await invalidatePattern("workers:admin:*");
+
           return reply
             .status(200)
-            .send({ message: "Шаг 3 успешно сохранен", nextStep: 4 });
+            .send({ message: "Шаг 3 успешно сохранён", nextStep: 4 });
         } catch (error: unknown) {
           if (error instanceof z.ZodError) {
             req.log.warn(
@@ -809,18 +900,31 @@ export default async function workerRoutes(fastify: FastifyInstance) {
     );
 
     // --------------------------------------------------------
-    // STEP 4: Financial Info & Final Submission (Marks onboarding_completed = true)
+    // STEP 4: Optional Financial Info & Final Submission
     // --------------------------------------------------------
     workerOnlyRoutes.post<{ Body: z.infer<typeof Step4FinancialSchema> }>(
       "/onboarding/step-4",
       async (req: FastifyRequest, reply: FastifyReply) => {
         try {
-          const userId = String(req.userId);
+          const userId = getAuthenticatedUserId(req);
+          if (!userId) {
+            return reply.status(401).send({ error: "Необходима авторизация" });
+          }
+
           const data = Step4FinancialSchema.parse(req.body ?? {});
 
           const existingWorker = await db
             .selectFrom("workers")
-            .select(["moderation_status", "onboarding_completed_at"])
+            .select([
+              "city",
+              "address",
+              "experience",
+              "passport_number",
+              "id_document_front_url",
+              "selfie_with_id_url",
+              "moderation_status",
+              "onboarding_completed_at",
+            ])
             .where("user_id", "=", userId)
             .executeTakeFirst();
 
@@ -832,17 +936,58 @@ export default async function workerRoutes(fastify: FastifyInstance) {
 
           const isAlreadyApproved =
             existingWorker.moderation_status === "APPROVED";
+          const hasBankDetails =
+            !data.skip &&
+            Boolean(
+              data.bankName &&
+              data.bankBik &&
+              data.checkingAccount &&
+              data.correspondentAccount,
+            );
+
+          // Approved workers opening this screen are explicitly editing payout details
+          if (isAlreadyApproved && !hasBankDetails) {
+            return reply.status(400).send({
+              error: "Заполните все банковские реквизиты для обновления",
+            });
+          }
+
+          // Guard against premature onboarding completion before Steps 2 & 3 are filled
+          if (!isAlreadyApproved) {
+            const step2Done =
+              hasText(existingWorker.city) &&
+              hasText(existingWorker.address) &&
+              hasText(existingWorker.experience);
+            const step3Done =
+              hasText(existingWorker.passport_number) &&
+              hasText(existingWorker.id_document_front_url) &&
+              hasText(existingWorker.selfie_with_id_url);
+
+            if (!step2Done || !step3Done) {
+              return reply.status(400).send({
+                error: !step2Done
+                  ? "Сначала заполните данные профиля (Шаг 2)"
+                  : "Сначала загрузите документы удостоверения личности (Шаг 3)",
+              });
+            }
+          }
+
           const now = new Date();
+          const bankFields = hasBankDetails
+            ? {
+                bank_name: data.bankName!,
+                bank_bik: data.bankBik!,
+                checking_account: data.checkingAccount!,
+                correspondent_account: data.correspondentAccount!,
+              }
+            : {};
 
           const updatePayload = {
             ...(data.taxId !== undefined ? { tax_id: data.taxId } : {}),
             ...(data.payoutDetails !== undefined
               ? { payout_details: data.payoutDetails }
               : {}),
-            bank_name: data.bankName ?? null,
-            bank_bik: data.bankBik ?? null,
-            checking_account: data.checkingAccount ?? null,
-            correspondent_account: data.correspondentAccount ?? null,
+            ...bankFields,
             onboarding_completed: true,
             onboarding_completed_at:
               existingWorker.onboarding_completed_at ?? now,
@@ -855,13 +1000,19 @@ export default async function workerRoutes(fastify: FastifyInstance) {
               .where("user_id", "=", userId)
               .execute();
 
+            await invalidatePattern("workers:admin:*");
+
             return reply.status(200).send({
-              message: "Платежные реквизиты успешно обновлены",
+              message: "Платёжные реквизиты успешно обновлены",
               isApprovedUpdate: true,
+              skippedBankDetails: false,
               onboardingCompleted: true,
               moderationStatus: "APPROVED",
             });
           }
+
+          const wasAlreadyPending =
+            existingWorker.moderation_status === "PENDING";
 
           await db.transaction().execute(async (tx) => {
             await tx
@@ -883,21 +1034,27 @@ export default async function workerRoutes(fastify: FastifyInstance) {
 
           await invalidatePattern("workers:admin:*");
 
-          try {
-            await notifyAdmins({
-              title: "Новый исполнитель ожидает проверки",
-              body: "Завершена 4-этапная регистрация. Документы ожидают модерации.",
-              type: "SYSTEM",
-              data: { workerId: userId },
-            });
-          } catch (notifErr) {
-            req.log.warn(notifErr, "Failed to notify admins on Step 4");
+          if (!wasAlreadyPending) {
+            try {
+              await notifyAdmins({
+                title: "Новый исполнитель ожидает проверки",
+                body: hasBankDetails
+                  ? "Завершена регистрация исполнителя с реквизитами. Документы ожидают модерации."
+                  : "Завершена регистрация исполнителя (реквизиты пропущены). Документы ожидают модерации.",
+                type: "SYSTEM",
+                data: { workerId: userId },
+              });
+            } catch (notifErr) {
+              req.log.warn(notifErr, "Failed to notify admins on Step 4");
+            }
           }
 
           return reply.status(200).send({
-            message:
-              "Регистрация завершена. Ваш профиль отправлен на проверку администратору.",
+            message: hasBankDetails
+              ? "Регистрация завершена. Ваш профиль отправлен на проверку администратору."
+              : "Анкета отправлена на проверку. Банковские реквизиты можно добавить позже в профиле.",
             isApprovedUpdate: false,
+            skippedBankDetails: !hasBankDetails,
             onboardingCompleted: true,
             moderationStatus: "PENDING",
           });
