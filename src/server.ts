@@ -12,6 +12,7 @@ import { commissionNotificationConsumer } from "./workers/commission-notificatio
 import { commissionReminderSweeper } from "./workers/commission-reminder-job.js";
 import { fcmStreamConsumer } from "./workers/fcm-stream-consumer.js";
 import { registerClientDeviceHook } from "./utils/client-device.js";
+import { registerGlobalErrorHandler } from "./plugins/error-handler.js";
 
 // Routes
 import adminFCMBroadcastRoutes from "./routes/admin-broadcast.js";
@@ -29,6 +30,8 @@ import paymentRoutes from "./routes/payment.js";
 import userRoutes from "./routes/user.js";
 import workerRoutes from "./routes/worker.js";
 import reviewRoutes from "./routes/reviews.js";
+import workerDebtPayment from "./routes/worker-debt-payments.js";
+import workerDebtPaymentRoutes from "./routes/worker-debt-payments.js";
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 const { host, port } = config;
@@ -111,6 +114,8 @@ async function buildServer() {
   // 4. Initialize Socket.io (attaches to Fastify's raw HTTP server)
   initializeSocket(fastify);
 
+  registerGlobalErrorHandler(fastify);
+
   // 5. Register REST Routes
   await fastify.register(authRoutes, { prefix: "/api/auth" });
   await fastify.register(jobRoutes, { prefix: "/api/jobs" });
@@ -126,6 +131,7 @@ async function buildServer() {
   await fastify.register(financeRoutes, { prefix: "/api/finance" });
   await fastify.register(cashWalletRoutes, { prefix: "/api" });
   await fastify.register(adminFCMBroadcastRoutes, { prefix: "/api" });
+  await fastify.register(workerDebtPaymentRoutes, { prefix: "/api" });
   await fastify.register(reviewRoutes, { prefix: "/api/reviews" });
 
   // 6. Health Check Route (verifies PostgreSQL & Redis)

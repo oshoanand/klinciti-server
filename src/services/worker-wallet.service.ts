@@ -38,6 +38,11 @@ export interface WalletSnapshot {
 const STREAM_KEY = "system_events";
 const STREAM_MAXLEN = "10000";
 
+function toFiniteNumber(raw: unknown, fallback = 0): number {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
 async function publishStreamEvent(
   eventType: string,
   payload: Record<string, unknown>,
@@ -156,8 +161,11 @@ export class WorkerWalletService {
 
     return {
       workerId: wallet.worker_id,
-      balanceKopeks: Number(wallet.balance_kopeks),
-      debtLimitKopeks: Number(wallet.debt_limit_kopeks),
+      balanceKopeks: toFiniteNumber(wallet.balance_kopeks, 0),
+      debtLimitKopeks: toFiniteNumber(
+        wallet.debt_limit_kopeks,
+        defaultDebtLimitKopeks,
+      ),
       canAcceptCash: wallet.can_accept_cash,
       manualCashBan: wallet.manual_cash_ban,
       debtBlockedAt: wallet.debt_blocked_at
@@ -234,10 +242,11 @@ export class WorkerWalletService {
     });
     const isDebtBlocked = isOverDebtLimit || isOverdue;
 
-    const warningThreshold = Math.round(
-      wallet.debtLimitKopeks * settings.warningThresholdRatio,
-    );
+    const ratio = settings.warningThresholdRatio;
+    const hasValidWarningRatio = ratio > 0 && ratio < 1;
+    const warningThreshold = Math.round(wallet.debtLimitKopeks * ratio);
     const warningTriggered =
+      hasValidWarningRatio &&
       !isDebtBlocked &&
       wallet.debtLimitKopeks < 0 &&
       balanceBefore > warningThreshold &&
@@ -249,9 +258,12 @@ export class WorkerWalletService {
         ? false
         : eligibleForCash;
 
+    // Preserve `debt_blocked_at` if cash access stays blocked awaiting manual unblock
     const nextDebtBlockedAt = isDebtBlocked
       ? (wallet.debtBlockedAt ?? now)
-      : null;
+      : nextCanAcceptCash
+        ? null
+        : wallet.debtBlockedAt;
 
     let statusChanged: "BLOCKED" | "UNBLOCKED" | "UNCHANGED" = "UNCHANGED";
     if (wallet.canAcceptCash && !nextCanAcceptCash && isDebtBlocked) {
@@ -322,8 +334,12 @@ export class WorkerWalletService {
    */
   async publishPostCommitEvents(
     snapshot: WalletSnapshot | null,
+    options?: { emitOnManualBan?: boolean },
   ): Promise<void> {
-    if (!snapshot || snapshot.alreadyProcessed || snapshot.manualBanChanged) {
+    if (!snapshot || snapshot.alreadyProcessed) {
+      return;
+    }
+    if (snapshot.manualBanChanged && !options?.emitOnManualBan) {
       return;
     }
 
@@ -391,9 +407,12 @@ export class WorkerWalletService {
       };
     }
 
-    const balance = wallet ? Number(wallet.balance_kopeks) : 0;
+    const balance = wallet ? toFiniteNumber(wallet.balance_kopeks, 0) : 0;
     const limit = wallet
-      ? Number(wallet.debt_limit_kopeks)
+      ? toFiniteNumber(
+          wallet.debt_limit_kopeks,
+          settings.defaultDebtLimitKopeks,
+        )
       : settings.defaultDebtLimitKopeks;
     const debtSince = wallet?.debt_since ? new Date(wallet.debt_since) : null;
 
@@ -404,10 +423,7 @@ export class WorkerWalletService {
       };
     }
 
-    if (
-      (wallet && !wallet.can_accept_cash) ||
-      this.isBalanceOverLimit(balance, limit)
-    ) {
+    if (this.isBalanceOverLimit(balance, limit)) {
       return {
         allowed: false,
         reason: `Превышен лимит долга по комиссии (${(Math.abs(balance) / 100).toFixed(0)} ₽). Погасите баланс для приема заказов за наличные.`,
@@ -429,16 +445,36 @@ export class WorkerWalletService {
       };
     }
 
-    if (
-      projectedCommissionKopeks > 0 &&
-      limit < 0 &&
-      balance - projectedCommissionKopeks < Math.round(limit * 1.5)
-    ) {
+    if (wallet && !wallet.can_accept_cash) {
       return {
         allowed: false,
         reason:
-          "Текущий баланс не позволяет взять крупный заказ за наличные. Погасите часть комиссии.",
+          balance < 0
+            ? `Прием наличных приостановлен (задолженность ${(Math.abs(balance) / 100).toFixed(0)} ₽). Погасите комиссию или обратитесь в поддержку.`
+            : "Прием наличных временно приостановлен и ожидает разблокировки администратором.",
       };
+    }
+
+    if (projectedCommissionKopeks > 0) {
+      // Prepaid-only limit (`limit === 0`): require balance to cover projected commission
+      if (limit === 0 && balance < projectedCommissionKopeks) {
+        return {
+          allowed: false,
+          reason:
+            "Недостаточно средств на балансе кошелька для комиссии по этому наличному заказу. Пополните кошелёк.",
+        };
+      }
+
+      if (
+        limit < 0 &&
+        balance - projectedCommissionKopeks < Math.round(limit * 1.5)
+      ) {
+        return {
+          allowed: false,
+          reason:
+            "Текущий баланс не позволяет взять крупный заказ за наличные. Погасите часть комиссии или пополните кошелёк.",
+        };
+      }
     }
 
     return { allowed: true };
@@ -452,6 +488,7 @@ export class WorkerWalletService {
     debtLimitKopeks?: number;
     manualCashBan?: boolean;
     resetOverdueClock?: boolean;
+    emitOnManualBan?: boolean;
   }): Promise<WalletSnapshot> {
     if (
       params.debtLimitKopeks !== undefined &&
@@ -531,7 +568,9 @@ export class WorkerWalletService {
       };
     });
 
-    await this.publishPostCommitEvents(snapshot);
+    await this.publishPostCommitEvents(snapshot, {
+      emitOnManualBan: params.emitOnManualBan,
+    });
     return snapshot;
   }
 
@@ -542,7 +581,7 @@ export class WorkerWalletService {
       .where("worker_id", "=", workerId)
       .executeTakeFirst();
 
-    return Math.max(0, Number(wallet?.balance_kopeks ?? 0));
+    return Math.max(0, toFiniteNumber(wallet?.balance_kopeks, 0));
   }
 }
 

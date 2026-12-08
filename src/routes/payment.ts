@@ -1,5 +1,4 @@
 import { FastifyInstance } from "fastify";
-import { createHash, timingSafeEqual } from "crypto";
 import { z } from "zod";
 import { db } from "../db/index.js";
 import type { CardRoleContext, PaymentStatus } from "../db/types.js";
@@ -13,6 +12,7 @@ import {
   callAcquiringApi,
   verifyAcquiringWebhookToken,
   verifyCardWebhookSignature,
+  verifyE2CWebhookToken,
 } from "../services/tinkoff.js";
 import {
   buildAgentFiscalReceipt,
@@ -22,8 +22,11 @@ import {
   executeNominalAccountPayout,
   initiateCardLinking,
   initiateRefund,
+  initiateWorkerWalletTopUp,
   recordLedgerEntry,
   setDefaultUserCard,
+  settleConfirmedWorkerDebtPayment,
+  settleConfirmedWorkerWalletTopUp,
   syncAndListUserCards,
   unlinkUserCard,
   saveLinkedCardFromWebhook,
@@ -48,10 +51,32 @@ const PaymentIdParamSchema = z.object({
   paymentId: z.string().uuid("Invalid payment ID"),
 });
 
+const LinkCardBodySchema = z
+  .object({
+    purpose: z.enum(["PAYMENT", "PAYOUT"]).optional(),
+  })
+  .optional()
+  .default({});
+
+const ListCardsQuerySchema = z.object({
+  purpose: z.enum(["PAYMENT", "PAYOUT", "ALL"]).optional(),
+});
+
 const InitSafeDealSchema = z.object({
   jobId: z.string().uuid("Invalid job ID"),
   savedCardId: z.string().uuid("Invalid saved card ID").optional(),
   cardId: z.string().uuid("Invalid card ID").optional(),
+});
+
+const WorkerWalletTopUpSchema = z.object({
+  amountKopeks: z
+    .number()
+    .int("Сумма должна быть целым числом копеек")
+    .min(10000, "Минимальная сумма пополнения — 100 ₽")
+    .max(15000000, "Максимальная сумма одного пополнения — 150 000 ₽"),
+  cardId: z.string().uuid("Некорректный ID карты").optional(),
+  saveCard: z.boolean().optional().default(false),
+  idempotencyKey: z.string().trim().min(8).max(128).optional(),
 });
 
 const CreateB2BInvoiceSchema = z.object({
@@ -92,6 +117,10 @@ const TinkoffAcquiringWebhookSchema = z
     Message: z.string().optional(),
     Token: z.string(),
     SpAccumulationId: z.union([z.number(), z.string()]).optional(),
+    RebillId: z.union([z.number(), z.string()]).optional(),
+    CardId: z.union([z.number(), z.string()]).optional(),
+    Pan: z.string().optional(),
+    ExpDate: z.string().optional(),
   })
   .passthrough();
 
@@ -126,6 +155,7 @@ const TinkoffCardWebhookSchema = z
     Success: z.boolean(),
     Status: z.string(),
     CardId: z.union([z.string(), z.number()]).optional(),
+    RebillId: z.union([z.string(), z.number()]).optional(),
     Pan: z.string().optional(),
     ExpDate: z.string().optional(),
     ErrorCode: z.string().optional(),
@@ -139,41 +169,24 @@ function getErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
-function verifyE2CWebhookToken(payload: Record<string, unknown>): boolean {
-  const password = process.env.TINKOFF_E2C_PASSWORD;
-  const receivedToken = typeof payload.Token === "string" ? payload.Token : "";
+function resolveRoleFromCustomerKey(
+  customerKey: string,
+  allowedRoles: Array<"CUSTOMER" | "WORKER">,
+): CardRoleContext | null {
+  const normalized = customerKey.trim().toLowerCase();
+  let resolved: CardRoleContext;
 
-  if (!password || !receivedToken) {
-    return false;
+  if (normalized.startsWith("worker_")) {
+    resolved = "WORKER";
+  } else if (normalized.startsWith("customer_")) {
+    resolved = "CUSTOMER";
+  } else if (allowedRoles.length === 1) {
+    resolved = allowedRoles[0];
+  } else {
+    resolved = "CUSTOMER";
   }
 
-  const entries: Record<string, string> = { Password: password };
-  for (const [key, value] of Object.entries(payload)) {
-    if (
-      key === "Token" ||
-      value === null ||
-      value === undefined ||
-      typeof value === "object"
-    ) {
-      continue;
-    }
-    entries[key] = String(value);
-  }
-
-  const concatenated = Object.keys(entries)
-    .sort()
-    .map((key) => entries[key])
-    .join("");
-
-  const expectedToken = createHash("sha256").update(concatenated).digest("hex");
-
-  const expectedBuf = Buffer.from(expectedToken, "utf8");
-  const receivedBuf = Buffer.from(receivedToken, "utf8");
-  if (expectedBuf.length !== receivedBuf.length) {
-    return false;
-  }
-
-  return timingSafeEqual(expectedBuf, receivedBuf);
+  return allowedRoles.includes(resolved) ? resolved : null;
 }
 
 async function invalidatePaymentJobCaches(
@@ -214,6 +227,12 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
         const userId = String(req.userId);
         const roleContext: CardRoleContext =
           (req.activeRole ?? req.userRole) === "WORKER" ? "WORKER" : "CUSTOMER";
+        const { purpose } = LinkCardBodySchema.parse(req.body ?? {});
+
+        // Workers linking cards for debt payment / wallet top-up use EACQ ("PAYMENT").
+        // E2C ("PAYOUT") is reserved strictly for Safe Deal outgoing payouts.
+        const effectivePurpose =
+          roleContext === "CUSTOMER" ? "PAYMENT" : (purpose ?? "PAYMENT");
 
         const user = await db
           .selectFrom("users")
@@ -222,35 +241,59 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           .where("deleted_at", "is", null)
           .executeTakeFirst();
 
+        if (!user) {
+          return reply.status(404).send({ error: "Пользователь не найден" });
+        }
+
         const result = await initiateCardLinking({
           userId,
           roleContext,
-          email: user?.email,
-          phone: user?.mobile,
+          purpose: effectivePurpose,
+          email: user.email,
+          phone: user.mobile,
         });
 
-        return reply.status(200).send({ data: result });
+        return reply.status(200).send({
+          data: {
+            ...result,
+            purpose: effectivePurpose,
+          },
+        });
       } catch (error: unknown) {
+        if (error instanceof z.ZodError) {
+          return reply.status(400).send({ error: error.issues[0]?.message });
+        }
         req.log.error(error, "Initiate Card Linking Error");
         return reply.status(500).send({
-          error: getErrorMessage(error, "Failed to initiate card linking"),
+          error: getErrorMessage(error, "Не удалось начать привязку карты"),
         });
       }
     });
 
-    // GET /api/payments/cards
+    // GET /api/payments/cards?purpose=PAYMENT|PAYOUT|ALL
     cardRoutes.get("/cards", async (req, reply) => {
       try {
         const userId = String(req.userId);
         const roleContext: CardRoleContext =
           (req.activeRole ?? req.userRole) === "WORKER" ? "WORKER" : "CUSTOMER";
+        const { purpose } = ListCardsQuerySchema.parse(req.query ?? {});
 
-        const cards = await syncAndListUserCards(userId, roleContext);
+        const effectivePurpose =
+          roleContext === "CUSTOMER" ? "PAYMENT" : (purpose ?? "PAYMENT");
+
+        const cards = await syncAndListUserCards(
+          userId,
+          roleContext,
+          effectivePurpose,
+        );
         return reply.status(200).send({ data: cards });
       } catch (error: unknown) {
+        if (error instanceof z.ZodError) {
+          return reply.status(400).send({ error: error.issues[0]?.message });
+        }
         req.log.error(error, "List Linked Cards Error");
         return reply.status(500).send({
-          error: getErrorMessage(error, "Failed to fetch linked cards"),
+          error: getErrorMessage(error, "Не удалось загрузить список карт"),
         });
       }
     });
@@ -273,14 +316,14 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
             .execute();
         }
 
-        return reply.status(200).send({ message: "Default card updated" });
+        return reply.status(200).send({ message: "Основная карта обновлена" });
       } catch (error: unknown) {
         if (error instanceof z.ZodError) {
           return reply.status(400).send({ error: error.issues[0]?.message });
         }
         req.log.error(error, "Set Default Card Error");
         return reply.status(400).send({
-          error: getErrorMessage(error, "Failed to set default card"),
+          error: getErrorMessage(error, "Не удалось обновить основную карту"),
         });
       }
     });
@@ -294,9 +337,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
         const { cardId } = CardIdParamSchema.parse(req.params);
 
         await unlinkUserCard(userId, roleContext, cardId);
-        return reply
-          .status(200)
-          .send({ message: "Card unlinked successfully" });
+        return reply.status(200).send({ message: "Карта успешно отвязана" });
       } catch (error: unknown) {
         if (error instanceof z.ZodError) {
           return reply.status(400).send({ error: error.issues[0]?.message });
@@ -304,7 +345,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
         req.log.error(error, "Unlink Card Error");
         return reply
           .status(400)
-          .send({ error: getErrorMessage(error, "Failed to unlink card") });
+          .send({ error: getErrorMessage(error, "Не удалось отвязать карту") });
       }
     });
   });
@@ -737,11 +778,42 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
   });
 
   // --------------------------------------------------------
-  // WORKER
+  // WORKER: WALLET TOP-UP & TRANSACTION HISTORY
   // --------------------------------------------------------
   fastify.register(async (workerPaymentRoutes) => {
     workerPaymentRoutes.addHook("preHandler", verifyAuth);
     workerPaymentRoutes.addHook("preHandler", requireRole(["WORKER"]));
+
+    // POST /api/payments/worker/wallet/topup
+    workerPaymentRoutes.post("/worker/wallet/topup", async (req, reply) => {
+      try {
+        const workerId = String(req.userId);
+        const body = WorkerWalletTopUpSchema.parse(req.body);
+        const headerKey = req.headers["idempotency-key"];
+        const idempotencyKey =
+          (typeof headerKey === "string" && headerKey.trim().length >= 8
+            ? headerKey.trim()
+            : body.idempotencyKey) ?? `wtopup_${workerId}_${Date.now()}`;
+
+        const result = await initiateWorkerWalletTopUp({
+          workerId,
+          amountKopeks: body.amountKopeks,
+          cardId: body.cardId,
+          saveCard: body.saveCard,
+          idempotencyKey,
+        });
+
+        return reply.status(200).send(result);
+      } catch (error: unknown) {
+        if (error instanceof z.ZodError) {
+          return reply.status(400).send({ error: error.issues[0]?.message });
+        }
+        req.log.error(error, "Worker Wallet Top-Up Error");
+        return reply.status(500).send({
+          error: getErrorMessage(error, "Не удалось инициировать пополнение"),
+        });
+      }
+    });
 
     // GET /api/payments/worker/transactions?page=1&limit=10&direction=ALL
     workerPaymentRoutes.get("/worker/transactions", async (req, reply) => {
@@ -846,6 +918,22 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
         return reply.status(200).send("OK");
       }
 
+      const resolvedRole = resolveRoleFromCustomerKey(
+        payload.CustomerKey,
+        verifiedTerminal.allowedRoles,
+      );
+
+      if (!resolvedRole) {
+        req.log.warn(
+          {
+            customerKey: payload.CustomerKey,
+            allowedRoles: verifiedTerminal.allowedRoles,
+          },
+          "Card webhook ignored: CustomerKey role does not match terminal",
+        );
+        return reply.status(200).send("OK");
+      }
+
       if (
         payload.Success &&
         payload.Status === "COMPLETED" &&
@@ -854,9 +942,11 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
       ) {
         const result = await saveLinkedCardFromWebhook({
           customerKey: payload.CustomerKey,
-          expectedRole: verifiedTerminal.expectedRole,
+          expectedRole: resolvedRole,
           provider: verifiedTerminal.provider,
           cardId: String(payload.CardId),
+          rebillId:
+            payload.RebillId !== undefined ? String(payload.RebillId) : null,
           panMask: payload.Pan,
           expDate: payload.ExpDate ?? null,
         });
@@ -865,9 +955,9 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           req.log.warn(
             {
               customerKey: payload.CustomerKey,
-              expectedRole: verifiedTerminal.expectedRole,
+              expectedRole: resolvedRole,
             },
-            "Card webhook ignored: invalid CustomerKey or role/terminal mismatch",
+            "Card webhook ignored: invalid CustomerKey or user not found",
           );
           return reply.status(200).send("OK");
         }
@@ -876,6 +966,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           userId: result.userId,
           roleContext: result.roleContext,
           provider: verifiedTerminal.provider,
+          cardPurpose: verifiedTerminal.cardPurpose,
           cardId: result.card.id,
           cardMask: result.card.card_mask,
           wasAutoDefaulted: result.wasAutoDefaulted,
@@ -889,7 +980,9 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           title: "Карта привязана",
           body:
             result.roleContext === "WORKER"
-              ? `Карта ${result.card.card_mask} успешно добавлена для получения выплат.`
+              ? verifiedTerminal.cardPurpose === "PAYMENT"
+                ? `Карта ${result.card.card_mask} добавлена для оплаты комиссии и пополнения кошелька.`
+                : `Карта ${result.card.card_mask} успешно добавлена для получения выплат.`
               : `Карта ${result.card.card_mask} успешно привязана для оплаты заказов.`,
           type: "INFO",
           data: {
@@ -922,12 +1015,16 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
 
       return reply.status(200).send("OK");
     } catch (error: unknown) {
-      req.log.error(error, "T-Bank Card Webhook Error");
-      return reply.status(200).send("OK");
+      if (error instanceof z.ZodError) {
+        req.log.warn(error, "Malformed T-Bank Card Webhook Payload");
+        return reply.status(200).send("OK");
+      }
+      req.log.error(error, "T-Bank Card Webhook Error (triggering retry)");
+      return reply.status(500).send("RETRY");
     }
   });
 
-  // POST /api/payments/tinkoff/webhook (Incoming Customer Payment Events)
+  // POST /api/payments/tinkoff/webhook (Customer Safe Deal Payments & Worker Wallet Top-Ups)
   fastify.post("/tinkoff/webhook", async (req, reply) => {
     try {
       const payload = TinkoffAcquiringWebhookSchema.parse(req.body);
@@ -941,6 +1038,66 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
       }
 
       const providerTxId = String(payload.PaymentId);
+
+      // 1. Worker Wallet Top-Up Webhook Branch (`OrderId` starts with `wtopup_`)
+      if (payload.OrderId.startsWith("wtopup_")) {
+        if (payload.Status === "CONFIRMED") {
+          try {
+            const settled = await settleConfirmedWorkerWalletTopUp({
+              orderId: payload.OrderId,
+              tbankPaymentId: providerTxId,
+              paidAmountKopeks: Math.round(payload.Amount),
+              rebillId:
+                payload.RebillId !== undefined
+                  ? String(payload.RebillId)
+                  : undefined,
+              cardId:
+                payload.CardId !== undefined
+                  ? String(payload.CardId)
+                  : undefined,
+              pan: payload.Pan,
+              expDate: payload.ExpDate,
+            });
+
+            if (!settled.found) {
+              req.log.warn(
+                { providerTxId, orderId: payload.OrderId },
+                "Webhook received for unknown worker wallet top-up",
+              );
+            }
+          } catch (settleErr: unknown) {
+            const msg = getErrorMessage(settleErr, "");
+            if (msg.toLowerCase().includes("amount mismatch")) {
+              req.log.error(
+                { providerTxId, orderId: payload.OrderId, error: msg },
+                "Worker wallet top-up amount mismatch",
+              );
+              return reply.status(200).send("OK");
+            }
+            throw settleErr;
+          }
+        } else if (
+          payload.Status === "REJECTED" ||
+          payload.Status === "CANCELED" ||
+          payload.Status === "REVERSED"
+        ) {
+          await db
+            .updateTable("worker_wallet_topups")
+            .set({
+              status: payload.Status === "CANCELED" ? "CANCELED" : "FAILED",
+              error_code: payload.ErrorCode ?? null,
+              error_message: payload.Message ?? null,
+              updated_at: new Date(),
+            })
+            .where("order_id", "=", payload.OrderId)
+            .where("status", "=", "PENDING")
+            .execute();
+        }
+
+        return reply.status(200).send("OK");
+      }
+
+      // 2. Customer Safe Deal Job Payment Branch
       const payment = await db
         .selectFrom("payments")
         .selectAll()
@@ -1140,8 +1297,110 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
 
       return reply.status(200).send("OK");
     } catch (error: unknown) {
-      req.log.error(error, "T-Bank Acquiring Webhook Error");
+      if (error instanceof z.ZodError) {
+        req.log.warn(error, "Malformed T-Bank Acquiring Webhook Payload");
+        return reply.status(200).send("OK");
+      }
+      req.log.error(error, "T-Bank Acquiring Webhook Error (triggering retry)");
+      return reply.status(500).send("RETRY");
+    }
+  });
+
+  // POST /api/payments/tinkoff/worker-debt-webhook (Worker Commission Debt Acquiring Events)
+  fastify.post("/tinkoff/worker-debt-webhook", async (req, reply) => {
+    try {
+      const payload = TinkoffAcquiringWebhookSchema.parse(req.body);
+
+      if (!verifyAcquiringWebhookToken(payload)) {
+        req.log.warn(
+          { orderId: payload.OrderId },
+          "Invalid T-Bank worker-debt-webhook signature",
+        );
+        return reply.status(200).send("OK");
+      }
+
+      if (!payload.OrderId.startsWith("wdebt_")) {
+        req.log.warn(
+          { orderId: payload.OrderId },
+          "Unexpected OrderId prefix on worker-debt-webhook",
+        );
+        return reply.status(200).send("OK");
+      }
+
+      const providerTxId = String(payload.PaymentId);
+
+      if (payload.Status === "CONFIRMED") {
+        try {
+          const settled = await settleConfirmedWorkerDebtPayment({
+            orderId: payload.OrderId,
+            tbankPaymentId: providerTxId,
+            paidAmountKopeks: Math.round(payload.Amount),
+            rebillId:
+              payload.RebillId !== undefined
+                ? String(payload.RebillId)
+                : undefined,
+            cardId:
+              payload.CardId !== undefined ? String(payload.CardId) : undefined,
+            pan: payload.Pan,
+            expDate: payload.ExpDate,
+          });
+
+          if (!settled.found) {
+            req.log.warn(
+              { providerTxId, orderId: payload.OrderId },
+              "Webhook received for unknown worker debt payment",
+            );
+          }
+        } catch (settleErr: unknown) {
+          const msg = getErrorMessage(settleErr, "");
+          if (msg.toLowerCase().includes("amount mismatch")) {
+            req.log.error(
+              { providerTxId, orderId: payload.OrderId, error: msg },
+              "Worker debt payment amount mismatch",
+            );
+            return reply.status(200).send("OK");
+          }
+          throw settleErr;
+        }
+      } else if (
+        payload.Status === "REJECTED" ||
+        payload.Status === "CANCELED" ||
+        payload.Status === "REVERSED"
+      ) {
+        const errorDetail = [
+          payload.ErrorCode ? `[${payload.ErrorCode}]` : null,
+          payload.Message ||
+            (payload.Status === "CANCELED"
+              ? "Оплата отменена пользователем"
+              : payload.Status),
+        ]
+          .filter(Boolean)
+          .join(" ");
+
+        await db
+          .updateTable("worker_debt_payments")
+          .set({
+            status: "FAILED",
+            tbank_payment_id: providerTxId,
+            error_message: errorDetail,
+            updated_at: new Date(),
+          })
+          .where("order_id", "=", payload.OrderId)
+          .where("status", "!=", "CONFIRMED")
+          .execute();
+      }
+
       return reply.status(200).send("OK");
+    } catch (error: unknown) {
+      if (error instanceof z.ZodError) {
+        req.log.warn(error, "Malformed T-Bank Worker Debt Webhook Payload");
+        return reply.status(200).send("OK");
+      }
+      req.log.error(
+        error,
+        "T-Bank Worker Debt Webhook Error (triggering retry)",
+      );
+      return reply.status(500).send("RETRY");
     }
   });
 
@@ -1231,8 +1490,12 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
 
       return reply.status(200).send("OK");
     } catch (error: unknown) {
-      req.log.error(error, "T-Bank E2C Webhook Error");
-      return reply.status(200).send("OK");
+      if (error instanceof z.ZodError) {
+        req.log.warn(error, "Malformed T-Bank E2C Webhook Payload");
+        return reply.status(200).send("OK");
+      }
+      req.log.error(error, "T-Bank E2C Webhook Error (triggering retry)");
+      return reply.status(500).send("RETRY");
     }
   });
 

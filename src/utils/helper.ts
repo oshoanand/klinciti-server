@@ -9,17 +9,21 @@ import { sendOTPtoMobile } from "../sms/sms-gate.js";
 export const generateOTP = (): string =>
   crypto.randomInt(100000, 1000000).toString();
 
+const STRICT_EMAIL_REGEX =
+  /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+
 export const validateIdentifier = (val: string): boolean => {
   const trimmed = val.trim();
   if (!trimmed) return false;
 
   if (trimmed.includes("@")) {
-    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
+    if (trimmed.length > 254 || trimmed.includes("..")) return false;
+    const tld = trimmed.split(".").pop() ?? "";
+    return STRICT_EMAIL_REGEX.test(trimmed) && /^[a-zA-Z]{2,}$/.test(tld);
   }
 
+  if (!/^[\d+\-()\s]+$/.test(trimmed)) return false;
   const digits = trimmed.replace(/\D/g, "");
-  // Allows 10-digit mobile numbers (9XXXXXXXXX) or 11-digit Russian numbers (7/8XXXXXXXXXX)
-  if (digits.length === 10) return true;
   return /^(7|8)\d{10}$/.test(digits);
 };
 
@@ -54,3 +58,31 @@ export const dispatchOTP = async (
     await sendOTPtoMobile(target, otp);
   }
 };
+
+export class HttpError extends Error {
+  public readonly statusCode: number;
+  public readonly code?: string;
+  public readonly details?: unknown;
+
+  constructor(
+    statusCode: number,
+    message: string,
+    options?: {
+      code?: string;
+      details?: unknown;
+      cause?: unknown;
+    },
+  ) {
+    super(
+      message,
+      options?.cause !== undefined ? { cause: options.cause } : undefined,
+    );
+    this.name = "HttpError";
+    this.statusCode = statusCode;
+    this.code = options?.code;
+    this.details = options?.details;
+
+    // Ensures `error instanceof HttpError` works reliably across TS/JS targets
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}

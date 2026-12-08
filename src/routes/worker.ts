@@ -13,8 +13,12 @@ import {
 import { generatePresignedUrl } from "../libs/minio.js";
 import { notifyAdmins, notifyUser } from "../services/notification.js";
 import { generateOTP, dispatchOTP } from "../utils/helper.js";
+import { cashSettingsService } from "../services/cash-settings.service.js";
 
 const MAX_OTP_ATTEMPTS = 5;
+
+const STRICT_EMAIL_REGEX =
+  /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
 
 function timingSafeOtpMatch(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -180,6 +184,22 @@ export const Step4FinancialSchema = z
   });
 
 const UpdateProfileSchema = z.object({
+  email: z
+    .string()
+    .trim()
+    .max(254, "Email слишком длинный")
+    .transform((v) => (v === "" ? null : v.toLowerCase()))
+    .nullable()
+    .optional()
+    .refine(
+      (v) =>
+        v === undefined ||
+        v === null ||
+        (!v.includes("..") &&
+          STRICT_EMAIL_REGEX.test(v) &&
+          /^[a-zA-Z]{2,}$/.test(v.split(".").pop() ?? "")),
+      { message: "Введите корректный Email" },
+    ),
   firstName: z.string().trim().min(1).optional(),
   middleName: z.preprocess(
     (val) => (val === "" || val === null ? null : String(val).trim()),
@@ -315,11 +335,16 @@ const getAuthenticatedUserId = (req: FastifyRequest): string =>
 const hasText = (val: string | null | undefined): boolean =>
   typeof val === "string" && val.trim().length > 0;
 
+const LedgerQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).optional().default(50),
+  offset: z.coerce.number().int().min(0).max(10_000).optional().default(0),
+});
+
 export default async function workerRoutes(fastify: FastifyInstance) {
-  // ========================================================
-  // SHARED WORKER / ADMIN ROUTE: IMMUTABLE LEDGER HISTORY
-  // Registered outside role-restricted sub-plugins so both WORKER & ADMIN can access
-  // ========================================================
+  // --------------------------------------------------------
+  // 1. GET /api/workers/:workerId/ledger
+  // Shared WORKER / ADMIN / SUPPORT route
+  // --------------------------------------------------------
   fastify.get(
     "/:workerId/ledger",
     {
@@ -332,15 +357,23 @@ export default async function workerRoutes(fastify: FastifyInstance) {
       try {
         const requesterId = String(req.userId);
         const { workerId } = WorkerIdParamSchema.parse(req.params);
+        const { limit, offset } = LedgerQuerySchema.parse(req.query ?? {});
         const activeRole = req.activeRole ?? req.userRole;
         const isAdmin =
           activeRole === "ADMINISTRATOR" || activeRole === "SUPPORT";
 
         if (!isAdmin && requesterId !== workerId) {
-          throw new HttpError(403, "Доступ запрещен");
+          throw new HttpError(403, "Доступ запрещён");
         }
 
-        const [wallet, entries] = await Promise.all([
+        const [workerExists, settings, wallet, entries] = await Promise.all([
+          db
+            .selectFrom("users")
+            .select(["id"])
+            .where("id", "=", workerId)
+            .where("deleted_at", "is", null)
+            .executeTakeFirst(),
+          cashSettingsService.getConfig(),
           db
             .selectFrom("worker_wallets")
             .selectAll()
@@ -351,20 +384,34 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             .selectAll()
             .where("worker_id", "=", workerId)
             .orderBy("created_at", "desc")
-            .limit(100)
+            .limit(limit)
+            .offset(offset)
             .execute(),
         ]);
 
+        if (!workerExists) {
+          throw new HttpError(404, "Исполнитель не найден");
+        }
+
+        const effectiveWallet = wallet ?? {
+          worker_id: workerId,
+          balance_kopeks: 0,
+          debt_limit_kopeks: settings.defaultDebtLimitKopeks,
+          can_accept_cash: settings.cashEnabled,
+          manual_cash_ban: false,
+          debt_blocked_at: null,
+          debt_since: null,
+        };
+
         return reply.status(200).send({
-          wallet: wallet ?? {
-            worker_id: workerId,
-            balance_kopeks: "0",
-            debt_limit_kopeks: "-300000",
-            can_accept_cash: true,
-            manual_cash_ban: false,
-            debt_blocked_at: null,
-          },
+          wallet: effectiveWallet,
           entries,
+          meta: {
+            limit,
+            offset,
+            count: entries.length,
+            hasMore: entries.length === limit,
+          },
         });
       } catch (error: unknown) {
         if (error instanceof HttpError) {
@@ -372,8 +419,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
         }
         if (error instanceof z.ZodError) {
           return reply.status(400).send({
-            error: "Некорректный ID исполнителя",
-            details: error.issues[0]?.message,
+            error: error.issues[0]?.message || "Некорректные параметры запроса",
           });
         }
         req.log.error(error, "Worker Ledger Error");
@@ -381,7 +427,6 @@ export default async function workerRoutes(fastify: FastifyInstance) {
       }
     },
   );
-
   // ========================================================
   // WORKER CONTROL (Routes accessed by Worker)
   // ========================================================
@@ -452,7 +497,7 @@ export default async function workerRoutes(fastify: FastifyInstance) {
     );
 
     // --------------------------------------------------------
-    // PATCH /profile : Updates Worker Profile
+    // PATCH /profile : Updates Worker Profile + Triggers Email OTP When Changed
     // --------------------------------------------------------
     workerOnlyRoutes.patch<{ Body: z.infer<typeof UpdateProfileSchema> }>(
       "/profile",
@@ -460,6 +505,58 @@ export default async function workerRoutes(fastify: FastifyInstance) {
         try {
           const userId = String(req.userId);
           const data = UpdateProfileSchema.parse(req.body);
+
+          const currentUser = await db
+            .selectFrom("users")
+            .select(["id", "email", "mobile"])
+            .where("id", "=", userId)
+            .where("deleted_at", "is", null)
+            .executeTakeFirst();
+
+          if (!currentUser) {
+            return reply.status(404).send({ error: "Профиль не найден" });
+          }
+
+          // Determine whether email is being cleared or changed (requiring OTP)
+          let pendingEmailToVerify: string | null = null;
+          let shouldClearEmail = false;
+
+          if (data.email !== undefined) {
+            const currentEmail =
+              currentUser.email?.trim().toLowerCase() ?? null;
+            const requestedEmail = data.email
+              ? normalizeContactTarget("EMAIL", data.email)
+              : null;
+
+            if (requestedEmail === null && currentEmail !== null) {
+              if (!currentUser.mobile || !currentUser.mobile.trim()) {
+                return reply.status(400).send({
+                  error:
+                    "Нельзя удалить Email, пока к аккаунту не привязан номер телефона",
+                });
+              }
+              shouldClearEmail = true;
+            } else if (
+              requestedEmail !== null &&
+              requestedEmail !== currentEmail
+            ) {
+              const existingOwner = await db
+                .selectFrom("users")
+                .select(["id"])
+                .where("email", "=", requestedEmail)
+                .where("id", "!=", userId)
+                .where("deleted_at", "is", null)
+                .executeTakeFirst();
+
+              if (existingOwner) {
+                return reply.status(409).send({
+                  error: "Этот Email уже привязан к другому аккаунту",
+                });
+              }
+
+              pendingEmailToVerify = requestedEmail;
+            }
+          }
 
           await db.transaction().execute(async (tx) => {
             const userUpdate: Record<string, unknown> = {};
@@ -492,6 +589,11 @@ export default async function workerRoutes(fastify: FastifyInstance) {
               userUpdate.image = data.image;
             }
 
+            if (shouldClearEmail) {
+              userUpdate.email = null;
+              userUpdate.email_verified = null;
+            }
+
             if (Object.keys(userUpdate).length > 0) {
               userUpdate.updated_at = new Date();
               await tx
@@ -513,11 +615,19 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             if (data.backgroundImage !== undefined)
               workerUpdate.background_image = data.backgroundImage;
 
-            if (data.legalType !== undefined)
+            if (data.legalType !== undefined) {
               workerUpdate.legal_type = data.legalType;
+              if (data.legalType === "SELF_EMPLOYED") {
+                workerUpdate.company_name = null;
+              }
+            }
             if (data.inn !== undefined) workerUpdate.inn = data.inn;
-            if (data.companyName !== undefined)
+            if (
+              data.companyName !== undefined &&
+              data.legalType !== "SELF_EMPLOYED"
+            ) {
               workerUpdate.company_name = data.companyName;
+            }
             if (data.bankName !== undefined)
               workerUpdate.bank_name = data.bankName;
             if (data.bankBik !== undefined)
@@ -583,18 +693,251 @@ export default async function workerRoutes(fastify: FastifyInstance) {
             invalidatePattern("workers:admin:*"),
           ]);
 
-          return reply
-            .status(200)
-            .send({ message: "Профиль успешно обновлен" });
-        } catch (error: unknown) {
+          // Dispatch Email OTP outside the DB transaction so profile edits persist even if SMTP is slow
+          let emailOtpSent = false;
+          let cooldownSeconds = 50;
+
+          if (pendingEmailToVerify) {
+            const otpKey = `profile_otp:${userId}:${pendingEmailToVerify}`;
+            const cooldownKey = `profile_otp_cooldown:${userId}:${pendingEmailToVerify}`;
+            const remainingTtl = await redis.ttl(cooldownKey);
+
+            if (remainingTtl > 0) {
+              emailOtpSent = true;
+              cooldownSeconds = remainingTtl;
+            } else {
+              const otp = generateOTP();
+              await Promise.all([
+                redis.set(otpKey, otp, "EX", 300),
+                redis.set(cooldownKey, "1", "EX", 50),
+                redis.del(`otp_attempts:${otpKey}`),
+              ]);
+
+              try {
+                await dispatchOTP(true, pendingEmailToVerify, otp);
+                emailOtpSent = true;
+              } catch (dispatchErr) {
+                await redis.del(otpKey, cooldownKey);
+                req.log.error(dispatchErr, "Profile Email OTP Dispatch Error");
+                return reply.status(200).send({
+                  message:
+                    "Профиль сохранён, но не удалось отправить код на Email. Попробуйте ещё раз.",
+                  emailOtpSent: false,
+                });
+              }
+            }
+          }
+
+          return reply.status(200).send({
+            message: emailOtpSent
+              ? "Профиль сохранён. Введите код из письма для подтверждения Email."
+              : "Профиль успешно обновлён",
+            emailOtpSent,
+            ...(emailOtpSent
+              ? { pendingEmail: pendingEmailToVerify, cooldownSeconds }
+              : {}),
+          });
+        } catch (error: any) {
           if (error instanceof z.ZodError) {
             return reply.status(400).send({
               error: error.issues[0]?.message || "Ошибка валидации данных",
               details: error.issues,
             });
           }
+          if (error?.code === "23505") {
+            return reply.status(409).send({
+              error: "Этот Email уже привязан к другому аккаунту",
+            });
+          }
+          if (error?.code === "23503") {
+            return reply.status(400).send({
+              error: "Выбрана недействительная категория услуг",
+            });
+          }
           req.log.error(error, "Update Worker Profile Error");
           return reply.status(500).send({ error: "Ошибка обновления профиля" });
+        }
+      },
+    );
+
+    // --------------------------------------------------------
+    // POST /profile/verify-contact : Verify New Email or Mobile OTP
+    // --------------------------------------------------------
+    workerOnlyRoutes.post<{ Body: z.infer<typeof VerifyProfileContactSchema> }>(
+      "/profile/verify-contact",
+      async (req: FastifyRequest, reply: FastifyReply) => {
+        try {
+          const userId = String(req.userId);
+          const { type, target, otp } = VerifyProfileContactSchema.parse(
+            req.body,
+          );
+          const normalizedTarget = normalizeContactTarget(type, target);
+
+          const redisKey = `profile_otp:${userId}:${normalizedTarget}`;
+          const attemptsKey = `otp_attempts:${redisKey}`;
+          const cachedOtp = await redis.get(redisKey);
+
+          if (!cachedOtp) {
+            return reply
+              .status(400)
+              .send({ error: "Неверный или просроченный код подтверждения" });
+          }
+
+          if (!timingSafeOtpMatch(cachedOtp, otp)) {
+            const attempts = await redis.incr(attemptsKey);
+            if (attempts === 1) await redis.expire(attemptsKey, 300);
+            if (attempts >= MAX_OTP_ATTEMPTS) {
+              await redis.del(redisKey, attemptsKey);
+              return reply.status(429).send({
+                error: "Превышено число попыток. Запросите новый код.",
+              });
+            }
+            return reply
+              .status(400)
+              .send({ error: "Неверный или просроченный код подтверждения" });
+          }
+
+          // Reject if another active account owns this email/mobile
+          const existingOwner = await db
+            .selectFrom("users")
+            .select(["id"])
+            .where(type === "EMAIL" ? "email" : "mobile", "=", normalizedTarget)
+            .where("id", "!=", userId)
+            .where("deleted_at", "is", null)
+            .executeTakeFirst();
+
+          if (existingOwner) {
+            return reply.status(409).send({
+              error:
+                type === "EMAIL"
+                  ? "Этот Email уже привязан к другому аккаунту"
+                  : "Этот номер телефона уже привязан к другому аккаунту",
+            });
+          }
+
+          const now = new Date();
+          const nowIso = now.toISOString();
+          await db
+            .updateTable("users")
+            .set(
+              type === "EMAIL"
+                ? {
+                    email: normalizedTarget,
+                    email_verified: nowIso,
+                    updated_at: now,
+                  }
+                : {
+                    mobile: normalizedTarget,
+                    mobile_verified: nowIso,
+                    updated_at: now,
+                  },
+            )
+            .where("id", "=", userId)
+            .execute();
+
+          await Promise.all([
+            redis.del(
+              redisKey,
+              attemptsKey,
+              `profile_otp_cooldown:${userId}:${normalizedTarget}`,
+            ),
+            invalidateKeys(`worker:${userId}`),
+            invalidatePattern("workers:admin:*"),
+          ]);
+
+          return reply.status(200).send({
+            message:
+              type === "EMAIL"
+                ? "Email успешно подтвержден"
+                : "Номер телефона успешно подтвержден",
+            type,
+            target: normalizedTarget,
+            verifiedAt: nowIso,
+          });
+        } catch (error: any) {
+          if (error instanceof z.ZodError) {
+            return reply.status(400).send({ error: error.issues[0]?.message });
+          }
+          if (error?.code === "23505") {
+            return reply.status(409).send({
+              error: "Эти данные уже привязаны к другому аккаунту",
+            });
+          }
+          req.log.error(error, "Verify Profile Contact Error");
+          return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
+        }
+      },
+    );
+
+    // --------------------------------------------------------
+    // POST /profile/resend-contact-otp : Resend Contact OTP (50s cooldown)
+    // --------------------------------------------------------
+    workerOnlyRoutes.post<{
+      Body: z.infer<typeof ResendProfileContactOtpSchema>;
+    }>(
+      "/profile/resend-contact-otp",
+      async (req: FastifyRequest, reply: FastifyReply) => {
+        try {
+          const userId = String(req.userId);
+          const { type, target } = ResendProfileContactOtpSchema.parse(
+            req.body,
+          );
+          const normalizedTarget = normalizeContactTarget(type, target);
+
+          const existingOwner = await db
+            .selectFrom("users")
+            .select(["id"])
+            .where(type === "EMAIL" ? "email" : "mobile", "=", normalizedTarget)
+            .where("id", "!=", userId)
+            .where("deleted_at", "is", null)
+            .executeTakeFirst();
+
+          if (existingOwner) {
+            return reply.status(409).send({
+              error:
+                type === "EMAIL"
+                  ? "Этот Email уже привязан к другому аккаунту"
+                  : "Этот номер телефона уже привязан к другому аккаунту",
+            });
+          }
+
+          const cooldownKey = `profile_otp_cooldown:${userId}:${normalizedTarget}`;
+          const remainingTtl = await redis.ttl(cooldownKey);
+          if (remainingTtl > 0) {
+            return reply.status(429).send({
+              error: `Повторная отправка возможна через ${remainingTtl} сек.`,
+              retryAfter: remainingTtl,
+            });
+          }
+
+          const otp = generateOTP();
+          const otpKey = `profile_otp:${userId}:${normalizedTarget}`;
+          await Promise.all([
+            redis.set(otpKey, otp, "EX", 300),
+            redis.set(cooldownKey, "1", "EX", 50),
+            redis.del(`otp_attempts:${otpKey}`),
+          ]);
+
+          try {
+            await dispatchOTP(type === "EMAIL", normalizedTarget, otp);
+          } catch (dispatchErr) {
+            // Do not lock out the user for 50s if SMTP/SMS delivery failed
+            await redis.del(otpKey, cooldownKey);
+            throw dispatchErr;
+          }
+
+          return reply.status(200).send({
+            message: "Новый код подтверждения отправлен",
+            cooldownSeconds: 50,
+          });
+        } catch (error: unknown) {
+          if (error instanceof z.ZodError) {
+            return reply.status(400).send({ error: error.issues[0]?.message });
+          }
+          req.log.error(error, "Resend Profile Contact OTP Error");
+          return reply
+            .status(500)
+            .send({ error: "Не удалось отправить код повторно" });
         }
       },
     );
@@ -1071,172 +1414,6 @@ export default async function workerRoutes(fastify: FastifyInstance) {
           }
           req.log.error(error, "Worker Onboarding Step 4 Error");
           return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
-        }
-      },
-    );
-
-    // --------------------------------------------------------
-    // POST /profile/verify-contact : Verify New Email or Mobile OTP
-    // --------------------------------------------------------
-    workerOnlyRoutes.post<{ Body: z.infer<typeof VerifyProfileContactSchema> }>(
-      "/profile/verify-contact",
-      async (req: FastifyRequest, reply: FastifyReply) => {
-        try {
-          const userId = String(req.userId);
-          const { type, target, otp } = VerifyProfileContactSchema.parse(
-            req.body,
-          );
-          const normalizedTarget = normalizeContactTarget(type, target);
-
-          const redisKey = `profile_otp:${userId}:${normalizedTarget}`;
-          const attemptsKey = `otp_attempts:${redisKey}`;
-          const cachedOtp = await redis.get(redisKey);
-
-          if (!cachedOtp) {
-            return reply
-              .status(400)
-              .send({ error: "Неверный или просроченный код подтверждения" });
-          }
-
-          if (!timingSafeOtpMatch(cachedOtp, otp)) {
-            const attempts = await redis.incr(attemptsKey);
-            if (attempts === 1) await redis.expire(attemptsKey, 300);
-            if (attempts >= MAX_OTP_ATTEMPTS) {
-              await redis.del(redisKey, attemptsKey);
-              return reply.status(429).send({
-                error: "Превышено число попыток. Запросите новый код.",
-              });
-            }
-            return reply
-              .status(400)
-              .send({ error: "Неверный или просроченный код подтверждения" });
-          }
-
-          // Reject if another active account owns this email/mobile
-          const existingOwner = await db
-            .selectFrom("users")
-            .select(["id"])
-            .where(type === "EMAIL" ? "email" : "mobile", "=", normalizedTarget)
-            .where("id", "!=", userId)
-            .where("deleted_at", "is", null)
-            .executeTakeFirst();
-
-          if (existingOwner) {
-            return reply.status(409).send({
-              error:
-                type === "EMAIL"
-                  ? "Этот Email уже привязан к другому аккаунту"
-                  : "Этот номер телефона уже привязан к другому аккаунту",
-            });
-          }
-
-          const nowIso = new Date().toISOString();
-          await db
-            .updateTable("users")
-            .set(
-              type === "EMAIL"
-                ? {
-                    email: normalizedTarget,
-                    email_verified: nowIso,
-                    updated_at: nowIso,
-                  }
-                : {
-                    mobile: normalizedTarget,
-                    mobile_verified: nowIso,
-                    updated_at: nowIso,
-                  },
-            )
-            .where("id", "=", userId)
-            .execute();
-
-          await redis.del(redisKey, attemptsKey);
-
-          return reply.status(200).send({
-            message:
-              type === "EMAIL"
-                ? "Email успешно подтвержден"
-                : "Номер телефона успешно подтвержден",
-            type,
-            verifiedAt: nowIso,
-          });
-        } catch (error: any) {
-          if (error instanceof z.ZodError) {
-            return reply.status(400).send({ error: error.issues[0]?.message });
-          }
-          if (error?.code === "23505") {
-            return reply.status(409).send({
-              error: "Эти данные уже привязаны к другому аккаунту",
-            });
-          }
-          req.log.error(error, "Verify Profile Contact Error");
-          return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
-        }
-      },
-    );
-
-    // --------------------------------------------------------
-    // POST /profile/resend-contact-otp : Resend Contact OTP (50s cooldown)
-    // --------------------------------------------------------
-    workerOnlyRoutes.post<{
-      Body: z.infer<typeof ResendProfileContactOtpSchema>;
-    }>(
-      "/profile/resend-contact-otp",
-      async (req: FastifyRequest, reply: FastifyReply) => {
-        try {
-          const userId = String(req.userId);
-          const { type, target } = ResendProfileContactOtpSchema.parse(
-            req.body,
-          );
-          const normalizedTarget = normalizeContactTarget(type, target);
-
-          const existingOwner = await db
-            .selectFrom("users")
-            .select(["id"])
-            .where(type === "EMAIL" ? "email" : "mobile", "=", normalizedTarget)
-            .where("id", "!=", userId)
-            .where("deleted_at", "is", null)
-            .executeTakeFirst();
-
-          if (existingOwner) {
-            return reply.status(409).send({
-              error:
-                type === "EMAIL"
-                  ? "Этот Email уже привязан к другому аккаунту"
-                  : "Этот номер телефона уже привязан к другому аккаунту",
-            });
-          }
-
-          const cooldownKey = `profile_otp_cooldown:${userId}:${normalizedTarget}`;
-          const remainingTtl = await redis.ttl(cooldownKey);
-          if (remainingTtl > 0) {
-            return reply.status(429).send({
-              error: `Повторная отправка возможна через ${remainingTtl} сек.`,
-              retryAfter: remainingTtl,
-            });
-          }
-
-          const otp = generateOTP();
-          const otpKey = `profile_otp:${userId}:${normalizedTarget}`;
-          await Promise.all([
-            redis.set(otpKey, otp, "EX", 300),
-            redis.set(cooldownKey, "1", "EX", 50),
-            redis.del(`otp_attempts:${otpKey}`),
-          ]);
-
-          await dispatchOTP(type === "EMAIL", normalizedTarget, otp);
-
-          return reply.status(200).send({
-            message: "Новый код подтверждения отправлен",
-            cooldownSeconds: 50,
-          });
-        } catch (error: unknown) {
-          if (error instanceof z.ZodError) {
-            return reply.status(400).send({ error: error.issues[0]?.message });
-          }
-          req.log.error(error, "Resend Profile Contact OTP Error");
-          return reply
-            .status(500)
-            .send({ error: "Не удалось отправить код повторно" });
         }
       },
     );

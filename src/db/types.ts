@@ -164,6 +164,12 @@ export type PayoutStatus =
   | "PAID_OUT"
   | "FAILED";
 
+export type WorkerWalletTopupStatus =
+  | "PENDING"
+  | "CONFIRMED"
+  | "FAILED"
+  | "CANCELED";
+
 export type PayoutCycle =
   | "INSTANT"
   | "DAILY"
@@ -234,6 +240,7 @@ export interface GarbageDisposerDatabase {
   payment_transactions: PaymentTransactionsTable;
   refunds: RefundsTable;
   saved_payment_methods: SavedPaymentMethodsTable;
+  worker_wallet_topups: WorkerWalletTopupsTable;
 
   worker_debt_payments: WorkerDebtPaymentsTable;
 
@@ -741,6 +748,7 @@ export interface SavedPaymentMethodsTable {
   role_context: CardRoleContext; // 'CUSTOMER' (Acquiring) | 'WORKER' (E2C Payouts)
   provider: PaymentProvider | string;
   provider_customer_key: string; // T-Bank CustomerKey
+  rebill_id: string | null;
   token: string; // T-Bank CardId
   card_mask: string; // e.g. "430000******0777"
   card_type: string | null; // e.g. "MIR", "VISA", "MASTERCARD"
@@ -774,6 +782,25 @@ export interface WorkerDebtPaymentsTable {
   >;
   created_at: Timestamp;
   updated_at: Timestamp;
+}
+
+export interface WorkerWalletTopupsTable {
+  id: Generated<string>;
+  worker_id: string;
+  amount_kopeks: number;
+  provider: Generated<PaymentProvider>;
+  provider_tx_id: string;
+  order_id: string;
+  saved_card_id: string | null;
+  payment_url: string | null;
+  save_card: Generated<boolean>;
+  status: Generated<WorkerWalletTopupStatus>;
+  idempotency_key: string;
+  error_code: string | null;
+  error_message: string | null;
+  paid_at: ColumnType<Date | null, Date | string | null, Date | string | null>;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
 }
 
 export interface PlatformFinanceSettingsTable {
@@ -895,3 +922,7 @@ export type NewWorkerWalletLedgerEntry = Insertable<WorkerWalletLedgerTable>;
 export type WorkerDebtPayment = Selectable<WorkerDebtPaymentsTable>;
 export type NewWorkerDebtPayment = Insertable<WorkerDebtPaymentsTable>;
 export type WorkerDebtPaymentUpdate = Updateable<WorkerDebtPaymentsTable>;
+
+export type WorkerWalletTopup = Selectable<WorkerWalletTopupsTable>;
+export type NewWorkerWalletTopup = Insertable<WorkerWalletTopupsTable>;
+export type WorkerWalletTopupUpdate = Updateable<WorkerWalletTopupsTable>;

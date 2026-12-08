@@ -16,11 +16,11 @@ const BUSINESS_API_URL = (
 ).replace(/\/$/, "");
 
 export const TINKOFF_CONFIG = {
-  // Standard Acquiring terminal (with Safe Deal / Nominal Account enabled)
+  // Standard Acquiring terminal (Customer payments + Worker debt/wallet top-ups)
   terminalKey: (process.env.TINKOFF_TERMINAL_KEY || "").trim(),
   password: (process.env.TINKOFF_PASSWORD || "").trim(),
 
-  // E2C Payout terminal (separate terminal key issued by T-Bank for Safe Deal payouts)
+  // E2C Payout terminal (Worker Safe Deal outgoing payouts)
   e2cTerminalKey: (process.env.TINKOFF_E2C_TERMINAL_KEY || "").trim(),
   e2cPassword: (
     process.env.TINKOFF_E2C_PASSWORD ||
@@ -50,7 +50,13 @@ export const TINKOFF_CONFIG = {
 
 export interface VerifiedCardTerminal {
   provider: "TINKOFF_EACQ" | "TINKOFF_E2C";
-  expectedRole: "CUSTOMER" | "WORKER";
+  /**
+   * For E2C this is always WORKER.
+   * For EACQ, both CUSTOMER and WORKER (wallet payment/top-up cards) share the acquiring terminal,
+   * so the webhook handler resolves the role from `CustomerKey` prefix (`worker_pay_` vs `customer_`).
+   */
+  allowedRoles: Array<"CUSTOMER" | "WORKER">;
+  cardPurpose: "PAYMENT" | "PAYOUT";
 }
 
 const httpClient: AxiosInstance = axios.create({
@@ -97,15 +103,25 @@ export function verifyAcquiringWebhookToken(
   return crypto.timingSafeEqual(a, b);
 }
 
+export function verifyE2CWebhookToken(
+  payload: Record<string, unknown>,
+): boolean {
+  return verifyAcquiringWebhookToken(payload, TINKOFF_CONFIG.e2cPassword);
+}
+
 export function verifyCardWebhookSignature(
   payload: Record<string, unknown>,
 ): VerifiedCardTerminal | null {
-  const terminalKey = String(payload.TerminalKey ?? "");
+  const terminalKey = String(payload.TerminalKey ?? "").trim();
 
   if (terminalKey && terminalKey === TINKOFF_CONFIG.terminalKey) {
     const valid = verifyAcquiringWebhookToken(payload, TINKOFF_CONFIG.password);
     return valid
-      ? { provider: "TINKOFF_EACQ", expectedRole: "CUSTOMER" }
+      ? {
+          provider: "TINKOFF_EACQ",
+          allowedRoles: ["CUSTOMER", "WORKER"],
+          cardPurpose: "PAYMENT",
+        }
       : null;
   }
 
@@ -114,7 +130,13 @@ export function verifyCardWebhookSignature(
       payload,
       TINKOFF_CONFIG.e2cPassword,
     );
-    return valid ? { provider: "TINKOFF_E2C", expectedRole: "WORKER" } : null;
+    return valid
+      ? {
+          provider: "TINKOFF_E2C",
+          allowedRoles: ["WORKER"],
+          cardPurpose: "PAYOUT",
+        }
+      : null;
   }
 
   return null;
