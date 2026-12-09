@@ -14,18 +14,12 @@ import { generatePresignedUrl } from "../libs/minio.js";
 import { notifyAdmins, notifyUser } from "../services/notification.js";
 import { generateOTP, dispatchOTP } from "../utils/helper.js";
 import { cashSettingsService } from "../services/cash-settings.service.js";
+import { HttpError } from "../utils/http-error.js";
 
 const MAX_OTP_ATTEMPTS = 5;
 
 const STRICT_EMAIL_REGEX =
   /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
-
-function timingSafeOtpMatch(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
 
 // ========================================================
 // SCHEMAS
@@ -304,15 +298,6 @@ const WorkerUploadUrlSchema = z.object({
   entityId: z.string().trim().optional(),
 });
 
-class HttpError extends Error {
-  constructor(
-    public readonly statusCode: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-
 function normalizeContactTarget(
   type: "EMAIL" | "MOBILE",
   target: string,
@@ -325,6 +310,13 @@ function normalizeContactTarget(
     digits = "7" + digits.slice(1);
   }
   return digits;
+}
+
+function timingSafeOtpMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 const getAuthenticatedUserId = (req: FastifyRequest): string =>
@@ -344,7 +336,6 @@ export default async function workerRoutes(fastify: FastifyInstance) {
   // --------------------------------------------------------
   // 1. GET /api/workers/:workerId/ledger
   // Shared WORKER / ADMIN / SUPPORT route
-  // --------------------------------------------------------
   fastify.get(
     "/:workerId/ledger",
     {
@@ -354,79 +345,67 @@ export default async function workerRoutes(fastify: FastifyInstance) {
       ],
     },
     async (req: FastifyRequest, reply: FastifyReply) => {
-      try {
-        const requesterId = String(req.userId);
-        const { workerId } = WorkerIdParamSchema.parse(req.params);
-        const { limit, offset } = LedgerQuerySchema.parse(req.query ?? {});
-        const activeRole = req.activeRole ?? req.userRole;
-        const isAdmin =
-          activeRole === "ADMINISTRATOR" || activeRole === "SUPPORT";
+      const requesterId = String(req.userId);
+      const { workerId } = WorkerIdParamSchema.parse(req.params);
+      const { limit, offset } = LedgerQuerySchema.parse(req.query ?? {});
+      const activeRole = req.activeRole ?? req.userRole;
+      const isAdmin =
+        activeRole === "ADMINISTRATOR" || activeRole === "SUPPORT";
 
-        if (!isAdmin && requesterId !== workerId) {
-          throw new HttpError(403, "Доступ запрещён");
-        }
-
-        const [workerExists, settings, wallet, entries] = await Promise.all([
-          db
-            .selectFrom("users")
-            .select(["id"])
-            .where("id", "=", workerId)
-            .where("deleted_at", "is", null)
-            .executeTakeFirst(),
-          cashSettingsService.getConfig(),
-          db
-            .selectFrom("worker_wallets")
-            .selectAll()
-            .where("worker_id", "=", workerId)
-            .executeTakeFirst(),
-          db
-            .selectFrom("worker_wallet_ledger")
-            .selectAll()
-            .where("worker_id", "=", workerId)
-            .orderBy("created_at", "desc")
-            .limit(limit)
-            .offset(offset)
-            .execute(),
-        ]);
-
-        if (!workerExists) {
-          throw new HttpError(404, "Исполнитель не найден");
-        }
-
-        const effectiveWallet = wallet ?? {
-          worker_id: workerId,
-          balance_kopeks: 0,
-          debt_limit_kopeks: settings.defaultDebtLimitKopeks,
-          can_accept_cash: settings.cashEnabled,
-          manual_cash_ban: false,
-          debt_blocked_at: null,
-          debt_since: null,
-        };
-
-        return reply.status(200).send({
-          wallet: effectiveWallet,
-          entries,
-          meta: {
-            limit,
-            offset,
-            count: entries.length,
-            hasMore: entries.length === limit,
-          },
-        });
-      } catch (error: unknown) {
-        if (error instanceof HttpError) {
-          return reply.status(error.statusCode).send({ error: error.message });
-        }
-        if (error instanceof z.ZodError) {
-          return reply.status(400).send({
-            error: error.issues[0]?.message || "Некорректные параметры запроса",
-          });
-        }
-        req.log.error(error, "Worker Ledger Error");
-        return reply.status(500).send({ error: "Внутренняя ошибка сервера" });
+      if (!isAdmin && requesterId !== workerId) {
+        throw new HttpError(403, "Доступ запрещён");
       }
+
+      const [workerExists, settings, wallet, entries] = await Promise.all([
+        db
+          .selectFrom("users")
+          .select(["id"])
+          .where("id", "=", workerId)
+          .where("deleted_at", "is", null)
+          .executeTakeFirst(),
+        cashSettingsService.getConfig(),
+        db
+          .selectFrom("worker_wallets")
+          .selectAll()
+          .where("worker_id", "=", workerId)
+          .executeTakeFirst(),
+        db
+          .selectFrom("worker_wallet_ledger")
+          .selectAll()
+          .where("worker_id", "=", workerId)
+          .orderBy("created_at", "desc")
+          .limit(limit)
+          .offset(offset)
+          .execute(),
+      ]);
+
+      if (!workerExists) {
+        throw new HttpError(404, "Исполнитель не найден");
+      }
+
+      const effectiveWallet = wallet ?? {
+        worker_id: workerId,
+        balance_kopeks: 0,
+        debt_limit_kopeks: settings.defaultDebtLimitKopeks,
+        can_accept_cash: settings.cashEnabled,
+        manual_cash_ban: false,
+        debt_blocked_at: null,
+        debt_since: null,
+      };
+
+      return reply.status(200).send({
+        wallet: effectiveWallet,
+        entries,
+        meta: {
+          limit,
+          offset,
+          count: entries.length,
+          hasMore: entries.length === limit,
+        },
+      });
     },
   );
+
   // ========================================================
   // WORKER CONTROL (Routes accessed by Worker)
   // ========================================================

@@ -16,17 +16,13 @@ const BUSINESS_API_URL = (
 ).replace(/\/$/, "");
 
 export const TINKOFF_CONFIG = {
-  // Standard Acquiring terminal (Customer payments + Worker debt/wallet top-ups)
+  // Standard Acquiring terminal (Customer Safe Deal payments + Worker wallet top-ups)
   terminalKey: (process.env.TINKOFF_TERMINAL_KEY || "").trim(),
   password: (process.env.TINKOFF_PASSWORD || "").trim(),
 
-  // E2C Payout terminal (Worker Safe Deal outgoing payouts)
+  // E2C Payout terminal (Worker Safe Deal outgoing payouts) — strict secret, no fallback
   e2cTerminalKey: (process.env.TINKOFF_E2C_TERMINAL_KEY || "").trim(),
-  e2cPassword: (
-    process.env.TINKOFF_E2C_PASSWORD ||
-    process.env.TINKOFF_PASSWORD ||
-    ""
-  ).trim(),
+  e2cPassword: (process.env.TINKOFF_E2C_PASSWORD || "").trim(),
   e2cPrivateKeyPem: (process.env.TINKOFF_E2C_PRIVATE_KEY || "").replace(
     /\\n/g,
     "\n",
@@ -51,9 +47,8 @@ export const TINKOFF_CONFIG = {
 export interface VerifiedCardTerminal {
   provider: "TINKOFF_EACQ" | "TINKOFF_E2C";
   /**
-   * For E2C this is always WORKER.
-   * For EACQ, both CUSTOMER and WORKER (wallet payment/top-up cards) share the acquiring terminal,
-   * so the webhook handler resolves the role from `CustomerKey` prefix (`worker_pay_` vs `customer_`).
+   * - E2C is strictly WORKER payout cards (`worker_<uuid>`).
+   * - EACQ is shared by CUSTOMER (`customer_<uuid>`) and WORKER wallet top-up cards (`worker_pay_<uuid>`).
    */
   allowedRoles: Array<"CUSTOMER" | "WORKER">;
   cardPurpose: "PAYMENT" | "PAYOUT";
@@ -88,12 +83,20 @@ export function generateAcquiringToken(
   return crypto.createHash("sha256").update(concatenated, "utf8").digest("hex");
 }
 
-export function verifyAcquiringWebhookToken(
+function verifyTokenTimingSafe(
   payload: Record<string, unknown>,
-  password: string = TINKOFF_CONFIG.password,
+  password: string,
+  expectedTerminalKey?: string,
 ): boolean {
-  const incomingToken = String(payload.Token || "");
+  const incomingToken = String(payload.Token ?? "").trim();
   if (!incomingToken || !password) return false;
+
+  if (expectedTerminalKey) {
+    const incomingTerminal = String(payload.TerminalKey ?? "").trim();
+    if (incomingTerminal !== expectedTerminalKey) {
+      return false;
+    }
+  }
 
   const expectedToken = generateAcquiringToken(payload, password);
   const a = Buffer.from(incomingToken, "utf8");
@@ -103,19 +106,44 @@ export function verifyAcquiringWebhookToken(
   return crypto.timingSafeEqual(a, b);
 }
 
+export function verifyAcquiringWebhookToken(
+  payload: Record<string, unknown>,
+  password: string = TINKOFF_CONFIG.password,
+): boolean {
+  const expectedTerminal =
+    password === TINKOFF_CONFIG.password && TINKOFF_CONFIG.terminalKey
+      ? TINKOFF_CONFIG.terminalKey
+      : undefined;
+  return verifyTokenTimingSafe(payload, password, expectedTerminal);
+}
+
 export function verifyE2CWebhookToken(
   payload: Record<string, unknown>,
 ): boolean {
-  return verifyAcquiringWebhookToken(payload, TINKOFF_CONFIG.e2cPassword);
+  if (!TINKOFF_CONFIG.e2cPassword) return false;
+  const expectedTerminal = TINKOFF_CONFIG.e2cTerminalKey || undefined;
+  return verifyTokenTimingSafe(
+    payload,
+    TINKOFF_CONFIG.e2cPassword,
+    expectedTerminal,
+  );
 }
 
 export function verifyCardWebhookSignature(
   payload: Record<string, unknown>,
 ): VerifiedCardTerminal | null {
   const terminalKey = String(payload.TerminalKey ?? "").trim();
+  if (!terminalKey) return null;
 
-  if (terminalKey && terminalKey === TINKOFF_CONFIG.terminalKey) {
-    const valid = verifyAcquiringWebhookToken(payload, TINKOFF_CONFIG.password);
+  if (
+    TINKOFF_CONFIG.terminalKey &&
+    terminalKey === TINKOFF_CONFIG.terminalKey
+  ) {
+    const valid = verifyTokenTimingSafe(
+      payload,
+      TINKOFF_CONFIG.password,
+      TINKOFF_CONFIG.terminalKey,
+    );
     return valid
       ? {
           provider: "TINKOFF_EACQ",
@@ -125,10 +153,14 @@ export function verifyCardWebhookSignature(
       : null;
   }
 
-  if (terminalKey && terminalKey === TINKOFF_CONFIG.e2cTerminalKey) {
-    const valid = verifyAcquiringWebhookToken(
+  if (
+    TINKOFF_CONFIG.e2cTerminalKey &&
+    terminalKey === TINKOFF_CONFIG.e2cTerminalKey
+  ) {
+    const valid = verifyTokenTimingSafe(
       payload,
       TINKOFF_CONFIG.e2cPassword,
+      TINKOFF_CONFIG.e2cTerminalKey,
     );
     return valid
       ? {

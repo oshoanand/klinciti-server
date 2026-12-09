@@ -1,7 +1,7 @@
 import cors from "@fastify/cors";
 import Fastify from "fastify";
 import { sql } from "kysely";
-
+import { randomUUID } from "crypto";
 import { config } from "./config/env.js";
 import { db } from "./db/index.js";
 import { initializeMinio } from "./libs/minio.js";
@@ -26,12 +26,10 @@ import fcmRoutes from "./routes/fcm.js";
 import financeRoutes from "./routes/finance.js";
 import jobRoutes from "./routes/jobs.js";
 import notificationRoutes from "./routes/notifications.js";
-import paymentRoutes from "./routes/payment.js";
+import paymentRoutes from "./routes/payments.js";
 import userRoutes from "./routes/user.js";
 import workerRoutes from "./routes/worker.js";
 import reviewRoutes from "./routes/reviews.js";
-import workerDebtPayment from "./routes/worker-debt-payments.js";
-import workerDebtPaymentRoutes from "./routes/worker-debt-payments.js";
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 const { host, port } = config;
@@ -39,7 +37,20 @@ const { host, port } = config;
 const fastify = Fastify({
   logger: true,
   trustProxy: true, // Preserves real client IP behind Nginx reverse proxy
+  requestIdHeader: "x-request-id",
+  genReqId: (req) => {
+    const incoming = req.headers["x-request-id"];
+    if (
+      typeof incoming === "string" &&
+      /^[a-zA-Z0-9_-]{8,64}$/.test(incoming)
+    ) {
+      return incoming;
+    }
+    return randomUUID();
+  },
 });
+
+registerGlobalErrorHandler(fastify);
 
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -69,17 +80,6 @@ async function buildServer() {
       }
     },
   );
-
-  // 2. Register CORS (`true` reflects request Origin safely when credentials: true)
-  // const corsOrigin = process.env.CORS_ORIGINS
-  //   ? process.env.CORS_ORIGINS.split(",").map((s) => s.trim())
-  //   : true;
-
-  // await fastify.register(cors, {
-  //   origin: corsOrigin,
-  //   methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
-  //   credentials: true,
-  // });
 
   // 2. Register CORS (`true` reflects request Origin safely when credentials: true)
   const corsOrigin = process.env.CORS_ORIGINS
@@ -114,8 +114,6 @@ async function buildServer() {
   // 4. Initialize Socket.io (attaches to Fastify's raw HTTP server)
   initializeSocket(fastify);
 
-  registerGlobalErrorHandler(fastify);
-
   // 5. Register REST Routes
   await fastify.register(authRoutes, { prefix: "/api/auth" });
   await fastify.register(jobRoutes, { prefix: "/api/jobs" });
@@ -131,7 +129,6 @@ async function buildServer() {
   await fastify.register(financeRoutes, { prefix: "/api/finance" });
   await fastify.register(cashWalletRoutes, { prefix: "/api" });
   await fastify.register(adminFCMBroadcastRoutes, { prefix: "/api" });
-  await fastify.register(workerDebtPaymentRoutes, { prefix: "/api" });
   await fastify.register(reviewRoutes, { prefix: "/api/reviews" });
 
   // 6. Health Check Route (verifies PostgreSQL & Redis)

@@ -29,15 +29,7 @@ export type BigIntDefaultColumn = ColumnType<
   number | string | bigint
 >;
 
-export type PaymentMethod = "CARD" | "CASH" | "BANK" | "B2B_INVOICE";
-
-export type WalletLedgerEntryType =
-  | "CASH_COMMISSION_DEBIT"
-  | "CARD_EARNING_CREDIT"
-  | "DEBT_SETTLEMENT"
-  | "PAYOUT_WITHDRAWAL"
-  | "DISPUTE_REVERSAL"
-  | "ADMIN_ADJUSTMENT";
+export type PaymentMethod = "CARD" | "SBP" | "CASH" | "BANK" | "B2B_INVOICE";
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonArray = JsonValue[];
@@ -99,13 +91,6 @@ export type NotificationType =
   | "JOB"
   | "CHAT_FCM";
 
-export type WorkerDebtPaymentStatus =
-  | "NEW"
-  | "AUTHORIZED"
-  | "CONFIRMED"
-  | "FAILED"
-  | "CANCELED";
-
 export type ReviewDirection = "CUSTOMER_TO_WORKER" | "WORKER_TO_CUSTOMER";
 export type ReviewStatus =
   | "PENDING_MODERATION"
@@ -156,10 +141,10 @@ export type PaymentStatus =
   | "CASH_DUE"
   | "CASH_CONFIRMED"
   | "DISPUTED";
+
 export type PayoutStatus =
   | "NOT_INITIATED"
-  | "SCHEDULED"
-  | "BLOCKED"
+  | "AWAITING_CARD"
   | "PROCESSING"
   | "PAID_OUT"
   | "FAILED";
@@ -169,6 +154,16 @@ export type WorkerWalletTopupStatus =
   | "CONFIRMED"
   | "FAILED"
   | "CANCELED";
+
+export type WalletLedgerEntryType =
+  | "CASH_COMMISSION_DEBIT"
+  | "DEBT_SETTLEMENT"
+  | "WALLET_TOPUP"
+  | "ONLINE_OFFSET"
+  | "PAYOUT_OFFSET"
+  | "PAYOUT_OFFSET_REVERSAL"
+  | "DISPUTE_REVERSAL"
+  | "MANUAL_ADJUSTMENT";
 
 export type PayoutCycle =
   | "INSTANT"
@@ -241,8 +236,6 @@ export interface GarbageDisposerDatabase {
   refunds: RefundsTable;
   saved_payment_methods: SavedPaymentMethodsTable;
   worker_wallet_topups: WorkerWalletTopupsTable;
-
-  worker_debt_payments: WorkerDebtPaymentsTable;
 
   platform_finance_settings: PlatformFinanceSettingsTable;
 
@@ -659,12 +652,11 @@ export interface SupportMessageTable {
 // ========================================================
 // PAYMENTS & BILLING TABLES
 // ========================================================
-
 export interface PaymentsTable {
   id: Generated<string>;
   job_id: string;
   customer_id: string;
-  worker_id: string | null;
+  worker_id: NullableColumn<string>;
 
   // Monetary values in RUB (numeric(12, 2))
   amount: NumericColumn;
@@ -678,38 +670,42 @@ export interface PaymentsTable {
   commission_rate_bps: Generated<number>; // Default 1000 (10.00%)
 
   status: ColumnType<PaymentStatus, PaymentStatus | undefined, PaymentStatus>;
-  payment_method: PaymentMethodType | null;
-  provider: PaymentProvider | string;
-  provider_tx_id: string | null; // T-Bank Acquiring PaymentId
-  payment_url: string | null;
+  payment_method: NullableColumn<PaymentMethodType>;
+  provider: PaymentProvider;
+  provider_tx_id: NullableColumn<string>; // T-Bank Acquiring PaymentId
+  payment_url: NullableColumn<string>;
 
   // T-Bank Safe Deal (Nominal Account) & E2C Worker Payout
-  deal_id: string | null; // T-Bank SpAccumulationId
+  deal_id: NullableColumn<string>; // T-Bank SpAccumulationId
   payout_status: ColumnType<
     PayoutStatus,
     PayoutStatus | undefined,
     PayoutStatus
   >;
-  payout_tx_id: string | null; // T-Bank E2C Payout PaymentId
-  payout_card_id: string | null; // Worker's linked E2C CardId
+  payout_tx_id: NullableColumn<string>; // T-Bank E2C Payout PaymentId
+  payout_card_id: NullableColumn<string>; // Worker's linked E2C CardId
 
   payout_blocked: Generated<boolean>;
   payout_block_reason: NullableColumn<string>;
   payout_scheduled_for: NullableTimestamp;
 
-  // B2B Invoice fields for IP / OOO customers
-  invoice_number: string | null;
-  invoice_id: string | null;
-  invoice_pdf_url: string | null;
-  payer_legal_type: LegalEntityType | null;
-  payer_name: string | null;
-  payer_inn: string | null;
-  payer_kpp: string | null;
+  debt_offset_kopeks: Generated<number>;
+  actual_payout_kopeks: NullableColumn<number>;
+  payout_attempt_count: Generated<number>;
 
-  idempotency_key: string | null;
-  error_code: string | null;
-  error_message: string | null;
-  metadata: JsonObject | null;
+  // B2B Invoice fields for IP / OOO customers
+  invoice_number: NullableColumn<string>;
+  invoice_id: NullableColumn<string>;
+  invoice_pdf_url: NullableColumn<string>;
+  payer_legal_type: NullableColumn<LegalEntityType>;
+  payer_name: NullableColumn<string>;
+  payer_inn: NullableColumn<string>;
+  payer_kpp: NullableColumn<string>;
+
+  idempotency_key: NullableColumn<string>;
+  error_code: NullableColumn<string>;
+  error_message: NullableColumn<string>;
+  metadata: NullableColumn<JsonObject>;
 
   created_at: Timestamp;
   updated_at: Timestamp;
@@ -721,11 +717,11 @@ export interface PaymentTransactionsTable {
   type: PaymentTransactionType;
   amount: NumericColumn;
   status: string;
-  provider_tx_id: string | null;
-  idempotency_key: string | null;
-  error_code: string | null;
-  error_message: string | null;
-  metadata: JsonObject | null;
+  provider_tx_id: NullableColumn<string>;
+  idempotency_key: NullableColumn<string>;
+  error_code: NullableColumn<string>;
+  error_message: NullableColumn<string>;
+  metadata: NullableColumn<JsonObject>;
   created_at: Timestamp;
 }
 
@@ -735,9 +731,9 @@ export interface RefundsTable {
   amount: NumericColumn;
   reason: string;
   status: RefundStatus;
-  provider_refund_id: string | null;
+  provider_refund_id: NullableColumn<string>;
   created_by: string;
-  metadata: JsonObject | null;
+  metadata: NullableColumn<JsonObject>;
   created_at: Timestamp;
   updated_at: Timestamp;
 }
@@ -745,41 +741,16 @@ export interface RefundsTable {
 export interface SavedPaymentMethodsTable {
   id: Generated<string>;
   user_id: string;
-  role_context: CardRoleContext; // 'CUSTOMER' (Acquiring) | 'WORKER' (E2C Payouts)
-  provider: PaymentProvider | string;
+  role_context: CardRoleContext; // 'CUSTOMER' (EACQ) | 'WORKER' (E2C primary + silent EACQ pair)
+  provider: PaymentProvider;
   provider_customer_key: string; // T-Bank CustomerKey
-  rebill_id: string | null;
+  rebill_id: NullableColumn<string>;
   token: string; // T-Bank CardId
   card_mask: string; // e.g. "430000******0777"
-  card_type: string | null; // e.g. "MIR", "VISA", "MASTERCARD"
-  exp_date: string | null; // e.g. "1228"
+  card_type: NullableColumn<string>; // e.g. "MIR", "VISA", "MASTERCARD"
+  exp_date: NullableColumn<string>; // e.g. "1228"
   is_default: Generated<boolean>;
   is_active: Generated<boolean>;
-  created_at: Timestamp;
-  updated_at: Timestamp;
-}
-
-export interface WorkerDebtPaymentsTable {
-  id: Generated<string>;
-  worker_id: string;
-  order_id: string;
-  tbank_payment_id: NullableColumn<string>;
-  amount_kopeks: number;
-  card_id: NullableColumn<string>;
-  save_card: Generated<boolean>;
-  status: ColumnType<
-    WorkerDebtPaymentStatus,
-    WorkerDebtPaymentStatus | undefined,
-    WorkerDebtPaymentStatus
-  >;
-  payment_url: NullableColumn<string>;
-  error_code: NullableColumn<string>;
-  error_message: NullableColumn<string>;
-  paid_at: ColumnType<
-    Date | null,
-    Date | string | null | undefined,
-    Date | string | null
-  >;
   created_at: Timestamp;
   updated_at: Timestamp;
 }
@@ -791,14 +762,16 @@ export interface WorkerWalletTopupsTable {
   provider: Generated<PaymentProvider>;
   provider_tx_id: string;
   order_id: string;
-  saved_card_id: string | null;
-  payment_url: string | null;
+  saved_card_id: NullableColumn<string>;
+  payment_url: NullableColumn<string>;
   save_card: Generated<boolean>;
   status: Generated<WorkerWalletTopupStatus>;
+  debt_deducted_kopeks: Generated<number>;
+  net_credited_kopeks: Generated<number>;
   idempotency_key: string;
-  error_code: string | null;
-  error_message: string | null;
-  paid_at: ColumnType<Date | null, Date | string | null, Date | string | null>;
+  error_code: NullableColumn<string>;
+  error_message: NullableColumn<string>;
+  paid_at: NullableTimestamp;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 }
@@ -918,10 +891,6 @@ export type WorkerWalletUpdate = Updateable<WorkerWalletsTable>;
 
 export type WorkerWalletLedgerEntry = Selectable<WorkerWalletLedgerTable>;
 export type NewWorkerWalletLedgerEntry = Insertable<WorkerWalletLedgerTable>;
-
-export type WorkerDebtPayment = Selectable<WorkerDebtPaymentsTable>;
-export type NewWorkerDebtPayment = Insertable<WorkerDebtPaymentsTable>;
-export type WorkerDebtPaymentUpdate = Updateable<WorkerDebtPaymentsTable>;
 
 export type WorkerWalletTopup = Selectable<WorkerWalletTopupsTable>;
 export type NewWorkerWalletTopup = Insertable<WorkerWalletTopupsTable>;

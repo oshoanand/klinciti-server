@@ -1,4 +1,4 @@
-import { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
 import { db } from "../db/index.js";
 import type { CardRoleContext, PaymentStatus } from "../db/types.js";
@@ -15,27 +15,34 @@ import {
   verifyE2CWebhookToken,
 } from "../services/tinkoff.js";
 import {
+  PaymentServiceError,
   buildAgentFiscalReceipt,
+  buildCompactOrderId,
   calculateSafeDealSplit,
   createB2BInvoiceForJob,
   ensureTinkoffCustomer,
   executeNominalAccountPayout,
+  getWorkerNominalPayoutBalance,
+  handleRejectedNominalPayout,
   initiateCardLinking,
   initiateRefund,
   initiateWorkerWalletTopUp,
+  kopecksToRubString,
   recordLedgerEntry,
+  rubToKopecks,
+  saveLinkedCardFromWebhook,
   setDefaultUserCard,
-  settleConfirmedWorkerDebtPayment,
   settleConfirmedWorkerWalletTopUp,
   syncAndListUserCards,
   unlinkUserCard,
-  saveLinkedCardFromWebhook,
+  withdrawWorkerNominalPayouts,
 } from "../services/payment-orchestrator.js";
 import { sendPaidJobReviewPrompts } from "../services/review.service.js";
 
 // ========================================================
 // CONSTANTS, ZOD SCHEMAS & HELPERS
 // ========================================================
+
 const SETTLED_JOB_PAYMENT_STATUSES: PaymentStatus[] = [
   "PAID",
   "CAPTURED",
@@ -74,10 +81,19 @@ const WorkerWalletTopUpSchema = z.object({
     .int("Сумма должна быть целым числом копеек")
     .min(10000, "Минимальная сумма пополнения — 100 ₽")
     .max(15000000, "Максимальная сумма одного пополнения — 150 000 ₽"),
+  paymentMethod: z.enum(["SBP", "CARD"]).optional().default("CARD"),
   cardId: z.string().uuid("Некорректный ID карты").optional(),
   saveCard: z.boolean().optional().default(false),
   idempotencyKey: z.string().trim().min(8).max(128).optional(),
 });
+
+const WithdrawPayoutsSchema = z
+  .object({
+    cardId: z.string().uuid("Некорректный ID карты").optional(),
+    paymentIds: z.array(z.string().uuid()).max(50).optional(),
+  })
+  .optional()
+  .default({});
 
 const CreateB2BInvoiceSchema = z.object({
   jobId: z.string().uuid("Invalid job ID"),
@@ -103,6 +119,11 @@ const TransactionsQuerySchema = z.object({
   page: z.string().regex(/^\d+$/).optional().default("1"),
   limit: z.string().regex(/^\d+$/).optional().default("10"),
   direction: z.enum(["ALL", "INCOMING", "OUTGOING"]).optional().default("ALL"),
+});
+
+const UpdateDefaultPaymentSchema = z.object({
+  defaultPaymentMethod: z.enum(["CARD", "CASH"]),
+  savedCardId: z.string().uuid().optional(),
 });
 
 const TinkoffAcquiringWebhookSchema = z
@@ -135,18 +156,6 @@ const TinkoffE2CWebhookSchema = z
   })
   .passthrough();
 
-interface TinkoffAcquiringInitResponse {
-  Success: boolean;
-  PaymentId: string | number;
-  PaymentURL: string;
-  SpAccumulationId?: string | number;
-}
-
-const UpdateDefaultPaymentSchema = z.object({
-  defaultPaymentMethod: z.enum(["CARD", "CASH"]),
-  savedCardId: z.string().uuid().optional(),
-});
-
 const TinkoffCardWebhookSchema = z
   .object({
     TerminalKey: z.string(),
@@ -164,9 +173,45 @@ const TinkoffCardWebhookSchema = z
   })
   .passthrough();
 
+interface TinkoffAcquiringInitResponse {
+  Success: boolean;
+  PaymentId: string | number;
+  PaymentURL: string;
+  SpAccumulationId?: string | number;
+}
+
+interface TinkoffAcquiringChargeResponse {
+  Success: boolean;
+  Status?: string;
+  Amount?: number;
+}
+
 function getErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message) return error.message;
   return fallback;
+}
+
+function sendRouteError(
+  reply: FastifyReply,
+  error: unknown,
+  fallback: string,
+  defaultStatus = 500,
+) {
+  if (error instanceof z.ZodError) {
+    return reply.status(400).send({
+      error: error.issues[0]?.message ?? "Ошибка валидации данных",
+      code: "VALIDATION_ERROR",
+    });
+  }
+  if (error instanceof PaymentServiceError) {
+    return reply.status(error.statusCode).send({
+      error: error.message,
+      ...(error.code ? { code: error.code } : {}),
+    });
+  }
+  return reply.status(defaultStatus).send({
+    error: getErrorMessage(error, fallback),
+  });
 }
 
 function resolveRoleFromCustomerKey(
@@ -210,9 +255,252 @@ async function invalidatePaymentJobCaches(
   ]);
 }
 
+/**
+ * Shared idempotent Safe Deal settlement handler used by both:
+ * 1) Synchronous one-tap linked-card `Charge` in `POST /tinkoff/init`
+ * 2) Asynchronous T-Bank `CONFIRMED` webhook in `POST /tinkoff/webhook`
+ */
+async function settleConfirmedSafeDealPayment(params: {
+  payment: {
+    id: string;
+    job_id: string;
+    customer_id: string;
+    worker_id: string | null;
+    amount: string;
+    platform_fee: string;
+    net_amount: string;
+    commission_rate_bps: number | null;
+    deal_id: string | null;
+  };
+  providerTxId: string;
+  paidAmountKopeks: number;
+  dealId: string | null;
+  log: FastifyInstance["log"];
+}): Promise<{ settled: boolean; amountMismatch?: boolean }> {
+  const expectedKopeks = rubToKopecks(params.payment.amount);
+  if (params.paidAmountKopeks !== expectedKopeks) {
+    params.log.error(
+      {
+        paymentId: params.payment.id,
+        expectedKopeks,
+        paidAmountKopeks: params.paidAmountKopeks,
+      },
+      "Customer Safe Deal payment amount mismatch",
+    );
+    return { settled: false, amountMismatch: true };
+  }
+
+  const transition = await db.transaction().execute(async (trx) => {
+    const now = new Date();
+
+    // Lock job row first to prevent two racing payment attempts from both settling
+    const jobRow = await trx
+      .selectFrom("jobs")
+      .select(["id", "payment_status"])
+      .where("id", "=", params.payment.job_id)
+      .forUpdate()
+      .executeTakeFirst();
+
+    if (!jobRow) {
+      return "SKIPPED" as const;
+    }
+
+    const currentPayment = await trx
+      .selectFrom("payments")
+      .select(["status", "error_code"])
+      .where("id", "=", params.payment.id)
+      .forUpdate()
+      .executeTakeFirst();
+
+    if (
+      !currentPayment ||
+      currentPayment.status === "PAID" ||
+      currentPayment.status === "CAPTURED"
+    ) {
+      return "ALREADY_SETTLED" as const;
+    }
+
+    if (
+      jobRow.payment_status &&
+      SETTLED_JOB_PAYMENT_STATUSES.includes(
+        jobRow.payment_status as PaymentStatus,
+      )
+    ) {
+      // Mark once so webhook retries do not spam admins
+      if (currentPayment.error_code === "DUPLICATE_CAPTURE") {
+        return "ALREADY_SETTLED" as const;
+      }
+
+      await trx
+        .updateTable("payments")
+        .set({
+          error_code: "DUPLICATE_CAPTURE",
+          error_message:
+            "Duplicate CONFIRMED capture received for an already-settled job",
+          updated_at: now,
+        })
+        .where("id", "=", params.payment.id)
+        .execute();
+
+      return "DUPLICATE_JOB_CAPTURE" as const;
+    }
+
+    await trx
+      .updateTable("payments")
+      .set({
+        status: "PAID",
+        deal_id: params.dealId,
+        updated_at: now,
+      })
+      .where("id", "=", params.payment.id)
+      .execute();
+
+    await trx
+      .updateTable("jobs")
+      .set({
+        payment_status: "PAID",
+        payment_method: "CARD",
+        updated_at: now,
+      })
+      .where("id", "=", params.payment.job_id)
+      .execute();
+
+    return "SETTLED" as const;
+  });
+
+  if (transition === "DUPLICATE_JOB_CAPTURE") {
+    params.log.error(
+      {
+        paymentId: params.payment.id,
+        jobId: params.payment.job_id,
+        providerTxId: params.providerTxId,
+      },
+      "Duplicate CONFIRMED capture received for an already-settled job (requires refund)",
+    );
+    await notifyAdmins({
+      title: "Повторная оплата по заказу — требуется возврат",
+      body: `По заказу #${params.payment.job_id.slice(0, 8)} поступила повторная оплата (${params.payment.amount} ₽, Tx ${params.providerTxId}).`,
+      type: "ALERT",
+      data: {
+        jobId: params.payment.job_id,
+        paymentId: params.payment.id,
+        providerTxId: params.providerTxId,
+      },
+    }).catch(() => {});
+    return { settled: false };
+  }
+
+  if (transition !== "SETTLED") {
+    return { settled: false };
+  }
+
+  await Promise.all([
+    recordLedgerEntry({
+      paymentId: params.payment.id,
+      type: "CAPTURE",
+      amountRub: params.payment.amount,
+      status: "CONFIRMED",
+      providerTxId: params.providerTxId,
+      idempotencyKey: `capture_${params.providerTxId}`,
+      metadata: { dealId: params.dealId },
+    }),
+    recordLedgerEntry({
+      paymentId: params.payment.id,
+      type: "COMMISSION",
+      amountRub: params.payment.platform_fee,
+      status: "ACCRUED",
+      providerTxId: params.providerTxId,
+      idempotencyKey: `commission_${params.providerTxId}`,
+      metadata: { commissionRateBps: params.payment.commission_rate_bps },
+    }),
+  ]);
+
+  await invalidatePaymentJobCaches(
+    params.payment.customer_id,
+    params.payment.worker_id,
+  );
+
+  await notifyUser({
+    userId: params.payment.customer_id,
+    appContext: "CUSTOMER",
+    title: "Оплата получена",
+    body: "Оплата заказа через Безопасную сделку успешно подтверждена.",
+    type: "INFO",
+    data: { jobId: params.payment.job_id, type: "PAYMENT" },
+  }).catch(() => {});
+
+  // Unlock optional two-sided review prompts (non-blocking)
+  void (async () => {
+    try {
+      const participantIds = [
+        params.payment.customer_id,
+        params.payment.worker_id,
+      ].filter((id): id is string => Boolean(id));
+
+      const users =
+        participantIds.length > 0
+          ? await db
+              .selectFrom("users")
+              .select(["id", "name"])
+              .where("id", "in", participantIds)
+              .execute()
+          : [];
+
+      const nameMap = new Map(users.map((u) => [u.id, u.name]));
+
+      await sendPaidJobReviewPrompts({
+        jobId: params.payment.job_id,
+        customerId: params.payment.customer_id,
+        workerId: params.payment.worker_id,
+        customerName: nameMap.get(params.payment.customer_id) ?? null,
+        workerName: params.payment.worker_id
+          ? (nameMap.get(params.payment.worker_id) ?? null)
+          : null,
+      });
+    } catch (promptErr: unknown) {
+      params.log.warn(
+        promptErr,
+        "Failed to dispatch paid-job review prompts after card capture",
+      );
+    }
+  })();
+
+  // Auto-payout (deducting pending commission debt atomically) OR park on Nominal Account (`AWAITING_CARD`)
+  executeNominalAccountPayout(params.payment.id)
+    .then(async (payoutRes) => {
+      if (payoutRes.status === "AWAITING_CARD" && params.payment.worker_id) {
+        await notifyUser({
+          userId: params.payment.worker_id,
+          appContext: "WORKER",
+          title: "Оплата получена — привяжите карту",
+          body: `За заказ начислено ${Number(params.payment.net_amount).toFixed(0)} ₽. Средства ждут в кошельке: привяжите банковскую карту для вывода.`,
+          type: "INFO",
+          data: {
+            jobId: params.payment.job_id,
+            paymentId: params.payment.id,
+            type: "WALLET",
+            subType: "PAYOUT_AWAITING_CARD",
+          },
+        }).catch(() => {});
+      }
+    })
+    .catch((err: unknown) => {
+      params.log.error(err, "Automated E2C Nominal Account Payout Failed");
+      notifyAdmins({
+        title: "Ошибка автовыплаты мастеру",
+        body: `Не удалось выполнить E2C выплату по заказу #${params.payment.job_id.slice(0, 8)}: ${getErrorMessage(err, "Unknown error")}`,
+        type: "ALERT",
+        data: { jobId: params.payment.job_id, paymentId: params.payment.id },
+      }).catch(() => {});
+    });
+
+  return { settled: true };
+}
+
 // ========================================================
 // ROUTES
 // ========================================================
+
 export default async function paymentRoutes(fastify: FastifyInstance) {
   // --------------------------------------------------------
   // CARD LINKING & MANAGEMENT (CUSTOMER & WORKER)
@@ -229,10 +517,11 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           (req.activeRole ?? req.userRole) === "WORKER" ? "WORKER" : "CUSTOMER";
         const { purpose } = LinkCardBodySchema.parse(req.body ?? {});
 
-        // Workers linking cards for debt payment / wallet top-up use EACQ ("PAYMENT").
-        // E2C ("PAYOUT") is reserved strictly for Safe Deal outgoing payouts.
+        // Workers linking cards for wallet top-up use EACQ ("PAYMENT");
+        // Safe Deal outgoing payouts use E2C ("PAYOUT").
+
         const effectivePurpose =
-          roleContext === "CUSTOMER" ? "PAYMENT" : (purpose ?? "PAYMENT");
+          roleContext === "CUSTOMER" ? "PAYMENT" : (purpose ?? "PAYOUT");
 
         const user = await db
           .selectFrom("users")
@@ -260,13 +549,8 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           },
         });
       } catch (error: unknown) {
-        if (error instanceof z.ZodError) {
-          return reply.status(400).send({ error: error.issues[0]?.message });
-        }
         req.log.error(error, "Initiate Card Linking Error");
-        return reply.status(500).send({
-          error: getErrorMessage(error, "Не удалось начать привязку карты"),
-        });
+        return sendRouteError(reply, error, "Не удалось начать привязку карты");
       }
     });
 
@@ -279,7 +563,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
         const { purpose } = ListCardsQuerySchema.parse(req.query ?? {});
 
         const effectivePurpose =
-          roleContext === "CUSTOMER" ? "PAYMENT" : (purpose ?? "PAYMENT");
+          roleContext === "CUSTOMER" ? "PAYMENT" : (purpose ?? "PAYOUT");
 
         const cards = await syncAndListUserCards(
           userId,
@@ -288,13 +572,8 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
         );
         return reply.status(200).send({ data: cards });
       } catch (error: unknown) {
-        if (error instanceof z.ZodError) {
-          return reply.status(400).send({ error: error.issues[0]?.message });
-        }
         req.log.error(error, "List Linked Cards Error");
-        return reply.status(500).send({
-          error: getErrorMessage(error, "Не удалось загрузить список карт"),
-        });
+        return sendRouteError(reply, error, "Не удалось загрузить список карт");
       }
     });
 
@@ -318,13 +597,13 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
 
         return reply.status(200).send({ message: "Основная карта обновлена" });
       } catch (error: unknown) {
-        if (error instanceof z.ZodError) {
-          return reply.status(400).send({ error: error.issues[0]?.message });
-        }
         req.log.error(error, "Set Default Card Error");
-        return reply.status(400).send({
-          error: getErrorMessage(error, "Не удалось обновить основную карту"),
-        });
+        return sendRouteError(
+          reply,
+          error,
+          "Не удалось обновить основную карту",
+          400,
+        );
       }
     });
 
@@ -339,13 +618,8 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
         await unlinkUserCard(userId, roleContext, cardId);
         return reply.status(200).send({ message: "Карта успешно отвязана" });
       } catch (error: unknown) {
-        if (error instanceof z.ZodError) {
-          return reply.status(400).send({ error: error.issues[0]?.message });
-        }
         req.log.error(error, "Unlink Card Error");
-        return reply
-          .status(400)
-          .send({ error: getErrorMessage(error, "Не удалось отвязать карту") });
+        return sendRouteError(reply, error, "Не удалось отвязать карту", 400);
       }
     });
   });
@@ -373,6 +647,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
             .select(["id", "card_mask", "card_type", "exp_date", "is_default"])
             .where("user_id", "=", userId)
             .where("role_context", "=", "CUSTOMER")
+            .where("provider", "=", "TINKOFF_EACQ")
             .where("is_active", "=", true)
             .orderBy("is_default", "desc")
             .orderBy("created_at", "desc")
@@ -385,12 +660,11 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
         });
       } catch (error: unknown) {
         req.log.error(error, "Fetch Customer Payment Preferences Error");
-        return reply.status(500).send({
-          error: getErrorMessage(
-            error,
-            "Не удалось загрузить настройки оплаты",
-          ),
-        });
+        return sendRouteError(
+          reply,
+          error,
+          "Не удалось загрузить настройки оплаты",
+        );
       }
     });
 
@@ -414,11 +688,15 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
               .where("id", "=", body.savedCardId)
               .where("user_id", "=", userId)
               .where("role_context", "=", "CUSTOMER")
+              .where("provider", "=", "TINKOFF_EACQ")
               .where("is_active", "=", true)
               .executeTakeFirst();
 
             if (!card) {
-              throw new Error("CARD_NOT_FOUND");
+              throw new PaymentServiceError(
+                404,
+                "Выбранная карта не найдена или неактивна",
+              );
             }
 
             await tx
@@ -426,6 +704,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
               .set({ is_default: false, updated_at: new Date() })
               .where("user_id", "=", userId)
               .where("role_context", "=", "CUSTOMER")
+              .where("provider", "=", "TINKOFF_EACQ")
               .execute();
 
             await tx
@@ -442,21 +721,12 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           savedCardId: body.savedCardId ?? null,
         });
       } catch (error: unknown) {
-        if (error instanceof z.ZodError) {
-          return reply.status(400).send({ error: error.issues[0]?.message });
-        }
-        if (error instanceof Error && error.message === "CARD_NOT_FOUND") {
-          return reply
-            .status(404)
-            .send({ error: "Выбранная карта не найдена или неактивна" });
-        }
         req.log.error(error, "Update Customer Payment Preferences Error");
-        return reply.status(500).send({
-          error: getErrorMessage(
-            error,
-            "Не удалось обновить способ оплаты по умолчанию",
-          ),
-        });
+        return sendRouteError(
+          reply,
+          error,
+          "Не удалось обновить способ оплаты по умолчанию",
+        );
       }
     });
 
@@ -547,14 +817,18 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
             });
           }
 
-          let validatedCard: { id: string; card_mask: string } | undefined;
+          let validatedCard:
+            | { id: string; card_mask: string; rebill_id: string | null }
+            | undefined;
+
           if (selectedCardId) {
             validatedCard = await db
               .selectFrom("saved_payment_methods")
-              .select(["id", "card_mask"])
+              .select(["id", "card_mask", "rebill_id"])
               .where("id", "=", selectedCardId)
               .where("user_id", "=", customerId)
               .where("role_context", "=", "CUSTOMER")
+              .where("provider", "=", "TINKOFF_EACQ")
               .where("is_active", "=", true)
               .executeTakeFirst();
 
@@ -573,7 +847,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
             job.customer_mobile,
           );
 
-          const orderId = `job_${job.id}_${Date.now()}`;
+          const orderId = buildCompactOrderId("job", job.id);
 
           const receipt = buildAgentFiscalReceipt({
             customerEmail: job.customer_email,
@@ -595,6 +869,12 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
               PayType: "O",
               CreateDealWithType: "NN",
               NotificationURL: `${TINKOFF_CONFIG.webhookBaseUrl}/api/payments/tinkoff/webhook`,
+              ...(TINKOFF_CONFIG.successUrl
+                ? { SuccessURL: TINKOFF_CONFIG.successUrl }
+                : {}),
+              ...(TINKOFF_CONFIG.failUrl
+                ? { FailURL: TINKOFF_CONFIG.failUrl }
+                : {}),
               Receipt: receipt,
               ...(validatedCard
                 ? {
@@ -611,7 +891,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
             ? String(initResponse.SpAccumulationId)
             : null;
 
-          await db
+          const insertedPayment = await db
             .insertInto("payments")
             .values({
               job_id: job.id,
@@ -631,21 +911,60 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
               payout_status: "NOT_INITIATED",
               idempotency_key: orderId,
             })
-            .execute();
+            .returningAll()
+            .executeTakeFirstOrThrow();
+
+          // Attempt one-tap Charge if customer selected a linked card with a valid RebillId
+          if (validatedCard?.rebill_id) {
+            try {
+              const chargeRes =
+                await callAcquiringApi<TinkoffAcquiringChargeResponse>(
+                  "Charge",
+                  {
+                    PaymentId: providerTxId,
+                    RebillId: validatedCard.rebill_id,
+                  },
+                );
+
+              if (chargeRes.Status === "CONFIRMED") {
+                await settleConfirmedSafeDealPayment({
+                  payment: insertedPayment,
+                  providerTxId,
+                  paidAmountKopeks: split.totalKopecks,
+                  dealId,
+                  log: req.log,
+                });
+
+                return reply.status(200).send({
+                  status: "CONFIRMED",
+                  requiresBrowserRedirect: false,
+                  paymentUrl: null,
+                  paymentId: providerTxId,
+                  dealId,
+                });
+              }
+            } catch (chargeErr: unknown) {
+              req.log.info(
+                {
+                  jobId: job.id,
+                  providerTxId,
+                  reason: getErrorMessage(chargeErr, "3-DS challenge required"),
+                },
+                "Linked-card Charge fell back to hosted PaymentURL",
+              );
+            }
+          }
 
           return reply.status(200).send({
+            status: "PENDING",
+            requiresBrowserRedirect: true,
             paymentUrl: initResponse.PaymentURL,
             paymentId: providerTxId,
             dealId,
           });
         } catch (error: unknown) {
-          if (error instanceof z.ZodError) {
-            return reply.status(400).send({ error: error.issues[0]?.message });
-          }
           req.log.error(error, "Init Safe Deal Payment Error");
-          return reply.status(500).send({
-            error: getErrorMessage(error, "Failed to initialize payment"),
-          });
+          return sendRouteError(reply, error, "Failed to initialize payment");
         }
       },
     );
@@ -677,13 +996,13 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
 
           return reply.status(201).send({ data: invoice });
         } catch (error: unknown) {
-          if (error instanceof z.ZodError) {
-            return reply.status(400).send({ error: error.issues[0]?.message });
-          }
           req.log.error(error, "Create B2B Invoice Error");
-          return reply.status(400).send({
-            error: getErrorMessage(error, "Failed to create B2B invoice"),
-          });
+          return sendRouteError(
+            reply,
+            error,
+            "Failed to create B2B invoice",
+            400,
+          );
         }
       },
     );
@@ -768,17 +1087,14 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           },
         });
       } catch (error: unknown) {
-        if (error instanceof z.ZodError) {
-          return reply.status(400).send({ error: error.issues[0]?.message });
-        }
         req.log.error(error, "Customer Fetch Transactions Error");
-        return reply.status(500).send({ error: "Ошибка загрузки транзакций" });
+        return sendRouteError(reply, error, "Ошибка загрузки транзакций");
       }
     });
   });
 
   // --------------------------------------------------------
-  // WORKER: WALLET TOP-UP & TRANSACTION HISTORY
+  // WORKER: WALLET TOP-UP, NOMINAL PAYOUT WALLET & TRANSACTIONS
   // --------------------------------------------------------
   fastify.register(async (workerPaymentRoutes) => {
     workerPaymentRoutes.addHook("preHandler", verifyAuth);
@@ -798,6 +1114,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
         const result = await initiateWorkerWalletTopUp({
           workerId,
           amountKopeks: body.amountKopeks,
+          paymentMethod: body.paymentMethod,
           cardId: body.cardId,
           saveCard: body.saveCard,
           idempotencyKey,
@@ -805,15 +1122,89 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
 
         return reply.status(200).send(result);
       } catch (error: unknown) {
-        if (error instanceof z.ZodError) {
-          return reply.status(400).send({ error: error.issues[0]?.message });
-        }
         req.log.error(error, "Worker Wallet Top-Up Error");
-        return reply.status(500).send({
-          error: getErrorMessage(error, "Не удалось инициировать пополнение"),
-        });
+        return sendRouteError(
+          reply,
+          error,
+          "Не удалось инициировать пополнение",
+        );
       }
     });
+
+    // GET /api/payments/worker/payout-wallet
+    // Returns funds held safely on T-Bank Nominal Account (`AWAITING_CARD` / `FAILED`)
+    // plus live estimated debt deduction before withdrawal.
+    workerPaymentRoutes.get("/worker/payout-wallet", async (req, reply) => {
+      try {
+        const workerId = String(req.userId);
+        const balance = await getWorkerNominalPayoutBalance(workerId);
+        return reply.status(200).send({ data: balance });
+      } catch (error: unknown) {
+        req.log.error(error, "Fetch Worker Nominal Payout Wallet Error");
+        return sendRouteError(
+          reply,
+          error,
+          "Не удалось загрузить баланс выплат",
+        );
+      }
+    });
+
+    // POST /api/payments/worker/payout-wallet/withdraw
+    // Transfers held Nominal-Account job earnings to the worker's linked TINKOFF_E2C card,
+    // automatically deducting any pending cash-commission debt under DB locks.
+    workerPaymentRoutes.post(
+      "/worker/payout-wallet/withdraw",
+      async (req, reply) => {
+        try {
+          const workerId = String(req.userId);
+          const body = WithdrawPayoutsSchema.parse(req.body ?? {});
+
+          const result = await withdrawWorkerNominalPayouts({
+            workerId,
+            cardId: body.cardId,
+            paymentIds: body.paymentIds,
+          });
+
+          await logAuditEvent("WORKER_NOMINAL_PAYOUT_WITHDRAW_INITIATED", {
+            workerId,
+            cardId: result.cardId,
+            cardMask: result.cardMask,
+            initiatedCount: result.initiatedCount,
+            offsetOnlyCount: result.offsetOnlyCount,
+            failedCount: result.failedCount,
+            totalInitiatedKopeks: result.totalInitiatedKopeks,
+            totalDebtOffsetKopeks: result.totalDebtOffsetKopeks,
+            timestamp: new Date().toISOString(),
+          });
+
+          let message: string;
+          if (result.failedCount > 0) {
+            message = `Отправлено выплат: ${result.initiatedCount + result.offsetOnlyCount}, ошибок: ${result.failedCount}`;
+          } else if (result.totalInitiatedKopeks > 0 && result.cardMask) {
+            const debtSuffix =
+              result.totalDebtOffsetKopeks > 0
+                ? ` (удержано в счёт долга: ${result.totalDebtOffsetRub} ₽)`
+                : "";
+            message = `Вывод ${result.totalInitiatedRub} ₽ на карту ${result.cardMask} отправлен${debtSuffix}`;
+          } else {
+            message = `Средства (${result.totalDebtOffsetRub} ₽) зачтены в счёт погашения задолженности по комиссии`;
+          }
+
+          return reply.status(200).send({
+            message,
+            data: result,
+          });
+        } catch (error: unknown) {
+          req.log.error(error, "Worker Withdraw Nominal Payouts Error");
+          return sendRouteError(
+            reply,
+            error,
+            "Не удалось выполнить вывод средств",
+            400,
+          );
+        }
+      },
+    );
 
     // GET /api/payments/worker/transactions?page=1&limit=10&direction=ALL
     workerPaymentRoutes.get("/worker/transactions", async (req, reply) => {
@@ -888,18 +1279,203 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           },
         });
       } catch (error: unknown) {
-        if (error instanceof z.ZodError) {
-          return reply.status(400).send({ error: error.issues[0]?.message });
-        }
         req.log.error(error, "Worker Fetch Transactions Error");
-        return reply.status(500).send({ error: "Ошибка загрузки транзакций" });
+        return sendRouteError(reply, error, "Ошибка загрузки транзакций");
       }
     });
   });
 
   // --------------------------------------------------------
-  // PUBLIC WEBHOOKS (ACQUIRING, CARD LINKING & E2C PAYOUTS)
+  // PUBLIC WEBHOOKS (CARD LINKING, ACQUIRING & E2C PAYOUTS)
   // --------------------------------------------------------
+  // POST /api/payments/tinkoff/webhook (Customer Safe Deal Payments & Worker Wallet Top-Ups)
+  fastify.post("/tinkoff/webhook", async (req, reply) => {
+    try {
+      const payload = TinkoffAcquiringWebhookSchema.parse(req.body);
+
+      if (!verifyAcquiringWebhookToken(payload)) {
+        req.log.warn(
+          { orderId: payload.OrderId },
+          "Invalid T-Bank Acquiring webhook signature",
+        );
+        return reply.status(200).send("OK");
+      }
+
+      const providerTxId = String(payload.PaymentId);
+
+      // 1. Worker Wallet Top-Up Webhook Branch (`OrderId` starts with `wtopup_`)
+      if (payload.OrderId.startsWith("wtopup_")) {
+        if (payload.Status === "CONFIRMED") {
+          try {
+            const settled = await settleConfirmedWorkerWalletTopUp({
+              orderId: payload.OrderId,
+              tbankPaymentId: providerTxId,
+              paidAmountKopeks: Math.round(payload.Amount),
+              rebillId:
+                payload.RebillId !== undefined
+                  ? String(payload.RebillId)
+                  : undefined,
+              cardId:
+                payload.CardId !== undefined
+                  ? String(payload.CardId)
+                  : undefined,
+              pan: payload.Pan,
+              expDate: payload.ExpDate,
+            });
+
+            if (!settled.found) {
+              req.log.warn(
+                { providerTxId, orderId: payload.OrderId },
+                "Webhook received for unknown worker wallet top-up",
+              );
+            }
+          } catch (settleErr: unknown) {
+            if (
+              settleErr instanceof PaymentServiceError &&
+              settleErr.code === "AMOUNT_MISMATCH"
+            ) {
+              req.log.error(
+                {
+                  providerTxId,
+                  orderId: payload.OrderId,
+                  error: settleErr.message,
+                },
+                "Worker wallet top-up amount mismatch",
+              );
+              return reply.status(200).send("OK");
+            }
+            throw settleErr;
+          }
+        } else if (
+          payload.Status === "REJECTED" ||
+          payload.Status === "CANCELED" ||
+          payload.Status === "REVERSED" ||
+          payload.Status === "DEADLINE_EXPIRED"
+        ) {
+          const isCanceled =
+            payload.Status === "CANCELED" ||
+            payload.Status === "DEADLINE_EXPIRED";
+
+          await db
+            .updateTable("worker_wallet_topups")
+            .set({
+              status: isCanceled ? "CANCELED" : "FAILED",
+              error_code: payload.ErrorCode ?? null,
+              error_message: payload.Message ?? null,
+              updated_at: new Date(),
+            })
+            .where("order_id", "=", payload.OrderId)
+            .where("status", "=", "PENDING")
+            .execute();
+        }
+
+        return reply.status(200).send("OK");
+      }
+
+      // 2. Customer Safe Deal Job Payment Branch
+      const payment = await db
+        .selectFrom("payments")
+        .selectAll()
+        .where("provider", "=", "TINKOFF_EACQ")
+        .where("provider_tx_id", "=", providerTxId)
+        .executeTakeFirst();
+
+      if (!payment) {
+        req.log.warn({ providerTxId }, "Webhook received for unknown payment");
+        return reply.status(200).send("OK");
+      }
+
+      const dealId = payload.SpAccumulationId
+        ? String(payload.SpAccumulationId)
+        : payment.deal_id;
+
+      if (payload.Status === "AUTHORIZED") {
+        const transitioned = await db
+          .updateTable("payments")
+          .set({
+            status: "AUTHORIZED",
+            deal_id: dealId,
+            updated_at: new Date(),
+          })
+          .where("id", "=", payment.id)
+          .where("status", "not in", ["AUTHORIZED", "PAID", "CAPTURED"])
+          .returning("id")
+          .executeTakeFirst();
+
+        if (transitioned) {
+          await recordLedgerEntry({
+            paymentId: payment.id,
+            type: "AUTHORIZE",
+            amountRub: payment.amount,
+            status: "AUTHORIZED",
+            providerTxId,
+            idempotencyKey: `auth_${providerTxId}`,
+          });
+        }
+      } else if (payload.Status === "CONFIRMED") {
+        await settleConfirmedSafeDealPayment({
+          payment,
+          providerTxId,
+          paidAmountKopeks: Math.round(payload.Amount),
+          dealId,
+          log: req.log,
+        });
+      } else if (
+        payload.Status === "REJECTED" ||
+        payload.Status === "CANCELED" ||
+        payload.Status === "REVERSED" ||
+        payload.Status === "DEADLINE_EXPIRED"
+      ) {
+        const mappedStatus =
+          payload.Status === "CANCELED" || payload.Status === "DEADLINE_EXPIRED"
+            ? "CANCELED"
+            : "FAILED";
+
+        await db.transaction().execute(async (trx) => {
+          const now = new Date();
+
+          const updatedPayment = await trx
+            .updateTable("payments")
+            .set({
+              status: mappedStatus,
+              error_code: payload.ErrorCode ?? null,
+              error_message: payload.Message ?? null,
+              updated_at: now,
+            })
+            .where("id", "=", payment.id)
+            .where("status", "not in", ["PAID", "CAPTURED"])
+            .returning("id")
+            .executeTakeFirst();
+
+          if (!updatedPayment) return;
+
+          await trx
+            .updateTable("jobs")
+            .set({
+              payment_status: mappedStatus,
+              updated_at: now,
+            })
+            .where("id", "=", payment.job_id)
+            .where("payment_status", "not in", SETTLED_JOB_PAYMENT_STATUSES)
+            .execute();
+        });
+
+        await invalidatePaymentJobCaches(
+          payment.customer_id,
+          payment.worker_id,
+        );
+      }
+
+      return reply.status(200).send("OK");
+    } catch (error: unknown) {
+      if (error instanceof z.ZodError) {
+        req.log.warn(error, "Malformed T-Bank Acquiring Webhook Payload");
+        return reply.status(200).send("OK");
+      }
+      req.log.error(error, "T-Bank Acquiring Webhook Error (triggering retry)");
+      return reply.status(500).send("RETRY");
+    }
+  });
 
   // POST /api/payments/tinkoff/card-webhook (AddCard 3DSHOLD Events for Customer & Worker)
   fastify.post("/tinkoff/card-webhook", async (req, reply) => {
@@ -980,13 +1556,12 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           title: "Карта привязана",
           body:
             result.roleContext === "WORKER"
-              ? verifiedTerminal.cardPurpose === "PAYMENT"
-                ? `Карта ${result.card.card_mask} добавлена для оплаты комиссии и пополнения кошелька.`
-                : `Карта ${result.card.card_mask} успешно добавлена для получения выплат.`
+              ? `Карта ${result.card.card_mask} привязана для получения выплат и пополнения кошелька.`
               : `Карта ${result.card.card_mask} успешно привязана для оплаты заказов.`,
           type: "INFO",
           data: {
             type: "CARD_LINKED",
+            cardPurpose: verifiedTerminal.cardPurpose,
             cardId: result.card.id,
           },
         }).catch((err: unknown) => {
@@ -1020,386 +1595,6 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
         return reply.status(200).send("OK");
       }
       req.log.error(error, "T-Bank Card Webhook Error (triggering retry)");
-      return reply.status(500).send("RETRY");
-    }
-  });
-
-  // POST /api/payments/tinkoff/webhook (Customer Safe Deal Payments & Worker Wallet Top-Ups)
-  fastify.post("/tinkoff/webhook", async (req, reply) => {
-    try {
-      const payload = TinkoffAcquiringWebhookSchema.parse(req.body);
-
-      if (!verifyAcquiringWebhookToken(payload)) {
-        req.log.warn(
-          { orderId: payload.OrderId },
-          "Invalid T-Bank Acquiring webhook signature",
-        );
-        return reply.status(200).send("OK");
-      }
-
-      const providerTxId = String(payload.PaymentId);
-
-      // 1. Worker Wallet Top-Up Webhook Branch (`OrderId` starts with `wtopup_`)
-      if (payload.OrderId.startsWith("wtopup_")) {
-        if (payload.Status === "CONFIRMED") {
-          try {
-            const settled = await settleConfirmedWorkerWalletTopUp({
-              orderId: payload.OrderId,
-              tbankPaymentId: providerTxId,
-              paidAmountKopeks: Math.round(payload.Amount),
-              rebillId:
-                payload.RebillId !== undefined
-                  ? String(payload.RebillId)
-                  : undefined,
-              cardId:
-                payload.CardId !== undefined
-                  ? String(payload.CardId)
-                  : undefined,
-              pan: payload.Pan,
-              expDate: payload.ExpDate,
-            });
-
-            if (!settled.found) {
-              req.log.warn(
-                { providerTxId, orderId: payload.OrderId },
-                "Webhook received for unknown worker wallet top-up",
-              );
-            }
-          } catch (settleErr: unknown) {
-            const msg = getErrorMessage(settleErr, "");
-            if (msg.toLowerCase().includes("amount mismatch")) {
-              req.log.error(
-                { providerTxId, orderId: payload.OrderId, error: msg },
-                "Worker wallet top-up amount mismatch",
-              );
-              return reply.status(200).send("OK");
-            }
-            throw settleErr;
-          }
-        } else if (
-          payload.Status === "REJECTED" ||
-          payload.Status === "CANCELED" ||
-          payload.Status === "REVERSED"
-        ) {
-          await db
-            .updateTable("worker_wallet_topups")
-            .set({
-              status: payload.Status === "CANCELED" ? "CANCELED" : "FAILED",
-              error_code: payload.ErrorCode ?? null,
-              error_message: payload.Message ?? null,
-              updated_at: new Date(),
-            })
-            .where("order_id", "=", payload.OrderId)
-            .where("status", "=", "PENDING")
-            .execute();
-        }
-
-        return reply.status(200).send("OK");
-      }
-
-      // 2. Customer Safe Deal Job Payment Branch
-      const payment = await db
-        .selectFrom("payments")
-        .selectAll()
-        .where("provider", "=", "TINKOFF_EACQ")
-        .where("provider_tx_id", "=", providerTxId)
-        .executeTakeFirst();
-
-      if (!payment) {
-        req.log.warn({ providerTxId }, "Webhook received for unknown payment");
-        return reply.status(200).send("OK");
-      }
-
-      const dealId = payload.SpAccumulationId
-        ? String(payload.SpAccumulationId)
-        : payment.deal_id;
-
-      if (payload.Status === "AUTHORIZED") {
-        const transitioned = await db
-          .updateTable("payments")
-          .set({
-            status: "AUTHORIZED",
-            deal_id: dealId,
-            updated_at: new Date(),
-          })
-          .where("id", "=", payment.id)
-          .where("status", "not in", ["AUTHORIZED", "PAID", "CAPTURED"])
-          .returning("id")
-          .executeTakeFirst();
-
-        if (transitioned) {
-          await recordLedgerEntry({
-            paymentId: payment.id,
-            type: "AUTHORIZE",
-            amountRub: payment.amount,
-            status: "AUTHORIZED",
-            providerTxId,
-            idempotencyKey: `auth_${providerTxId}`,
-          });
-        }
-      } else if (payload.Status === "CONFIRMED") {
-        const didTransition = await db.transaction().execute(async (trx) => {
-          const now = new Date();
-
-          const updatedPayment = await trx
-            .updateTable("payments")
-            .set({
-              status: "PAID",
-              deal_id: dealId,
-              updated_at: now,
-            })
-            .where("id", "=", payment.id)
-            .where("status", "not in", ["PAID", "CAPTURED"])
-            .returning("id")
-            .executeTakeFirst();
-
-          if (!updatedPayment) {
-            return false;
-          }
-
-          await trx
-            .updateTable("jobs")
-            .set({
-              payment_status: "PAID",
-              payment_method: "CARD",
-              updated_at: now,
-            })
-            .where("id", "=", payment.job_id)
-            .execute();
-
-          return true;
-        });
-
-        if (didTransition) {
-          await Promise.all([
-            recordLedgerEntry({
-              paymentId: payment.id,
-              type: "CAPTURE",
-              amountRub: payment.amount,
-              status: "CONFIRMED",
-              providerTxId,
-              idempotencyKey: `capture_${providerTxId}`,
-              metadata: { dealId },
-            }),
-            recordLedgerEntry({
-              paymentId: payment.id,
-              type: "COMMISSION",
-              amountRub: payment.platform_fee,
-              status: "ACCRUED",
-              providerTxId,
-              idempotencyKey: `commission_${providerTxId}`,
-              metadata: { commissionRateBps: payment.commission_rate_bps },
-            }),
-          ]);
-
-          await invalidatePaymentJobCaches(
-            payment.customer_id,
-            payment.worker_id,
-          );
-
-          await notifyUser({
-            userId: payment.customer_id,
-            appContext: "CUSTOMER",
-            title: "Оплата получена",
-            body: "Оплата заказа через Безопасную сделку успешно подтверждена.",
-            type: "INFO",
-            data: { jobId: payment.job_id, type: "PAYMENT" },
-          });
-
-          // Unlock optional two-sided review prompts for both Customer & Worker (non-blocking)
-          void (async () => {
-            try {
-              const participantIds = [
-                payment.customer_id,
-                payment.worker_id,
-              ].filter((id): id is string => Boolean(id));
-
-              const users =
-                participantIds.length > 0
-                  ? await db
-                      .selectFrom("users")
-                      .select(["id", "name"])
-                      .where("id", "in", participantIds)
-                      .execute()
-                  : [];
-
-              const nameMap = new Map(users.map((u) => [u.id, u.name]));
-
-              await sendPaidJobReviewPrompts({
-                jobId: payment.job_id,
-                customerId: payment.customer_id,
-                workerId: payment.worker_id,
-                customerName: nameMap.get(payment.customer_id) ?? null,
-                workerName: payment.worker_id
-                  ? (nameMap.get(payment.worker_id) ?? null)
-                  : null,
-              });
-            } catch (promptErr: unknown) {
-              req.log.warn(
-                promptErr,
-                "Failed to dispatch paid-job review prompts after card capture",
-              );
-            }
-          })();
-
-          executeNominalAccountPayout(payment.id).catch((err: unknown) => {
-            req.log.error(err, "Automated E2C Nominal Account Payout Failed");
-            notifyAdmins({
-              title: "Ошибка автовыплаты мастеру",
-              body: `Не удалось выполнить E2C выплату по заказу #${payment.job_id.slice(0, 8)}: ${getErrorMessage(err, "Unknown error")}`,
-              type: "ALERT",
-              data: { jobId: payment.job_id, paymentId: payment.id },
-            }).catch(() => {});
-          });
-        }
-      } else if (
-        payload.Status === "REJECTED" ||
-        payload.Status === "CANCELED" ||
-        payload.Status === "REVERSED"
-      ) {
-        const mappedStatus =
-          payload.Status === "CANCELED" ? "CANCELED" : "FAILED";
-
-        await db.transaction().execute(async (trx) => {
-          const now = new Date();
-
-          const updatedPayment = await trx
-            .updateTable("payments")
-            .set({
-              status: mappedStatus,
-              error_code: payload.ErrorCode ?? null,
-              error_message: payload.Message ?? null,
-              updated_at: now,
-            })
-            .where("id", "=", payment.id)
-            .where("status", "not in", ["PAID", "CAPTURED"])
-            .returning("id")
-            .executeTakeFirst();
-
-          if (!updatedPayment) return;
-
-          await trx
-            .updateTable("jobs")
-            .set({
-              payment_status: mappedStatus,
-              updated_at: now,
-            })
-            .where("id", "=", payment.job_id)
-            .where("payment_status", "not in", SETTLED_JOB_PAYMENT_STATUSES)
-            .execute();
-        });
-
-        await invalidatePaymentJobCaches(
-          payment.customer_id,
-          payment.worker_id,
-        );
-      }
-
-      return reply.status(200).send("OK");
-    } catch (error: unknown) {
-      if (error instanceof z.ZodError) {
-        req.log.warn(error, "Malformed T-Bank Acquiring Webhook Payload");
-        return reply.status(200).send("OK");
-      }
-      req.log.error(error, "T-Bank Acquiring Webhook Error (triggering retry)");
-      return reply.status(500).send("RETRY");
-    }
-  });
-
-  // POST /api/payments/tinkoff/worker-debt-webhook (Worker Commission Debt Acquiring Events)
-  fastify.post("/tinkoff/worker-debt-webhook", async (req, reply) => {
-    try {
-      const payload = TinkoffAcquiringWebhookSchema.parse(req.body);
-
-      if (!verifyAcquiringWebhookToken(payload)) {
-        req.log.warn(
-          { orderId: payload.OrderId },
-          "Invalid T-Bank worker-debt-webhook signature",
-        );
-        return reply.status(200).send("OK");
-      }
-
-      if (!payload.OrderId.startsWith("wdebt_")) {
-        req.log.warn(
-          { orderId: payload.OrderId },
-          "Unexpected OrderId prefix on worker-debt-webhook",
-        );
-        return reply.status(200).send("OK");
-      }
-
-      const providerTxId = String(payload.PaymentId);
-
-      if (payload.Status === "CONFIRMED") {
-        try {
-          const settled = await settleConfirmedWorkerDebtPayment({
-            orderId: payload.OrderId,
-            tbankPaymentId: providerTxId,
-            paidAmountKopeks: Math.round(payload.Amount),
-            rebillId:
-              payload.RebillId !== undefined
-                ? String(payload.RebillId)
-                : undefined,
-            cardId:
-              payload.CardId !== undefined ? String(payload.CardId) : undefined,
-            pan: payload.Pan,
-            expDate: payload.ExpDate,
-          });
-
-          if (!settled.found) {
-            req.log.warn(
-              { providerTxId, orderId: payload.OrderId },
-              "Webhook received for unknown worker debt payment",
-            );
-          }
-        } catch (settleErr: unknown) {
-          const msg = getErrorMessage(settleErr, "");
-          if (msg.toLowerCase().includes("amount mismatch")) {
-            req.log.error(
-              { providerTxId, orderId: payload.OrderId, error: msg },
-              "Worker debt payment amount mismatch",
-            );
-            return reply.status(200).send("OK");
-          }
-          throw settleErr;
-        }
-      } else if (
-        payload.Status === "REJECTED" ||
-        payload.Status === "CANCELED" ||
-        payload.Status === "REVERSED"
-      ) {
-        const errorDetail = [
-          payload.ErrorCode ? `[${payload.ErrorCode}]` : null,
-          payload.Message ||
-            (payload.Status === "CANCELED"
-              ? "Оплата отменена пользователем"
-              : payload.Status),
-        ]
-          .filter(Boolean)
-          .join(" ");
-
-        await db
-          .updateTable("worker_debt_payments")
-          .set({
-            status: "FAILED",
-            tbank_payment_id: providerTxId,
-            error_message: errorDetail,
-            updated_at: new Date(),
-          })
-          .where("order_id", "=", payload.OrderId)
-          .where("status", "!=", "CONFIRMED")
-          .execute();
-      }
-
-      return reply.status(200).send("OK");
-    } catch (error: unknown) {
-      if (error instanceof z.ZodError) {
-        req.log.warn(error, "Malformed T-Bank Worker Debt Webhook Payload");
-        return reply.status(200).send("OK");
-      }
-      req.log.error(
-        error,
-        "T-Bank Worker Debt Webhook Error (triggering retry)",
-      );
       return reply.status(500).send("RETRY");
     }
   });
@@ -1438,53 +1633,74 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           .executeTakeFirst();
 
         if (transitioned) {
+          const debtOffsetKopeks = Number(payment.debt_offset_kopeks ?? 0);
+          const actualPayoutKopeks =
+            payment.actual_payout_kopeks !== null &&
+            payment.actual_payout_kopeks !== undefined
+              ? Number(payment.actual_payout_kopeks)
+              : rubToKopecks(payment.net_amount);
+          const actualPayoutRub = kopecksToRubString(actualPayoutKopeks);
+
           await recordLedgerEntry({
             paymentId: payment.id,
             type: "PAYOUT",
-            amountRub: payment.net_amount,
+            amountRub: actualPayoutRub,
             status: "COMPLETED",
             providerTxId: payoutTxId,
             idempotencyKey: `payout_done_${payoutTxId}`,
+            metadata:
+              debtOffsetKopeks > 0
+                ? {
+                    debtOffsetKopeks,
+                    originalNetRub: payment.net_amount,
+                  }
+                : null,
           });
 
           if (payment.worker_id) {
+            const offsetNote =
+              debtOffsetKopeks > 0
+                ? ` (удержано в счёт погашения комиссии: ${kopecksToRubString(debtOffsetKopeks)} ₽)`
+                : "";
+
             await notifyUser({
               userId: payment.worker_id,
               appContext: "WORKER",
               title: "Выплата зачислена",
-              body: `На вашу карту переведено ${Number(payment.net_amount).toFixed(0)} ₽ за выполненный заказ.`,
+              body: `На вашу карту переведено ${actualPayoutRub} ₽ за выполненный заказ${offsetNote}.`,
               type: "INFO",
-              data: { jobId: payment.job_id, type: "PAYOUT" },
-            });
+              data: {
+                jobId: payment.job_id,
+                type: "PAYOUT",
+                debtOffsetKopeks,
+                actualPayoutKopeks,
+              },
+            }).catch(() => {});
           }
         }
       } else if (payload.Status === "REJECTED") {
         const errMsg = payload.Message ?? "E2C payout rejected";
+        const rollback = await handleRejectedNominalPayout({
+          paymentId: payment.id,
+          payoutTxId,
+          errorCode: payload.ErrorCode ?? null,
+          errorMessage: errMsg,
+        });
 
-        const transitioned = await db
-          .updateTable("payments")
-          .set({
-            payout_status: "FAILED",
-            error_code: payload.ErrorCode ?? null,
-            error_message: errMsg,
-            updated_at: new Date(),
-          })
-          .where("id", "=", payment.id)
-          .where("payout_status", "!=", "PAID_OUT")
-          .returning("id")
-          .executeTakeFirst();
-
-        if (transitioned) {
-          await recordLedgerEntry({
-            paymentId: payment.id,
-            type: "PAYOUT",
-            amountRub: payment.net_amount,
-            status: "FAILED",
-            providerTxId: payoutTxId,
-            idempotencyKey: `payout_fail_${payoutTxId}`,
-            errorCode: payload.ErrorCode ?? null,
-            errorMessage: errMsg,
-          });
+        if (rollback.reversed && rollback.workerId) {
+          await notifyUser({
+            userId: rollback.workerId,
+            appContext: "WORKER",
+            title: "Не удалось перевести выплату на карту",
+            body: `Средства (${Number(rollback.netAmountRub).toFixed(0)} ₽) сохранены в кошельке. Проверьте карту и повторите вывод.`,
+            type: "ALERT",
+            data: {
+              jobId: rollback.jobId,
+              paymentId: payment.id,
+              type: "WALLET",
+              subType: "PAYOUT_FAILED",
+            },
+          }).catch(() => {});
         }
       }
 
@@ -1579,13 +1795,8 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
             message: "B2B invoice payment confirmed and job marked as PAID",
           });
         } catch (error: unknown) {
-          if (error instanceof z.ZodError) {
-            return reply.status(400).send({ error: error.issues[0]?.message });
-          }
           req.log.error(error, "Confirm B2B Invoice Error");
-          return reply.status(500).send({
-            error: getErrorMessage(error, "Failed to confirm invoice"),
-          });
+          return sendRouteError(reply, error, "Failed to confirm invoice");
         }
       },
     );
@@ -1632,13 +1843,8 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           data: result,
         });
       } catch (error: unknown) {
-        if (error instanceof z.ZodError) {
-          return reply.status(400).send({ error: error.issues[0]?.message });
-        }
         req.log.error(error, "Refund Payment Error");
-        return reply
-          .status(400)
-          .send({ error: getErrorMessage(error, "Failed to process refund") });
+        return sendRouteError(reply, error, "Failed to process refund", 400);
       }
     });
 
@@ -1650,20 +1856,26 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
           const { paymentId } = PaymentIdParamSchema.parse(req.params);
           const result = await executeNominalAccountPayout(paymentId);
 
+          let message: string;
+          if (result.skipped) {
+            message = "Payout is already processing or completed";
+          } else if (result.status === "AWAITING_CARD") {
+            message =
+              "Worker has no active E2C payout card; funds remain held on Nominal Account";
+          } else if (result.status === "PAID_OUT") {
+            message =
+              "Net payout was fully offset against the worker's pending debt";
+          } else {
+            message = "Worker payout re-initiated successfully";
+          }
+
           return reply.status(200).send({
-            message: result.skipped
-              ? "Payout is already processing or completed"
-              : "Worker payout re-initiated successfully",
+            message,
             data: result,
           });
         } catch (error: unknown) {
-          if (error instanceof z.ZodError) {
-            return reply.status(400).send({ error: error.issues[0]?.message });
-          }
           req.log.error(error, "Retry Worker Payout Error");
-          return reply
-            .status(400)
-            .send({ error: getErrorMessage(error, "Failed to retry payout") });
+          return sendRouteError(reply, error, "Failed to retry payout", 400);
         }
       },
     );
