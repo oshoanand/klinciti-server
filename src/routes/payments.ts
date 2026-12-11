@@ -254,7 +254,6 @@ async function invalidatePaymentJobCaches(
       : Promise.resolve(),
   ]);
 }
-
 /**
  * Shared idempotent Safe Deal settlement handler used by both:
  * 1) Synchronous one-tap linked-card `Charge` in `POST /tinkoff/init`
@@ -296,13 +295,19 @@ async function settleConfirmedSafeDealPayment(params: {
     // Lock job row first to prevent two racing payment attempts from both settling
     const jobRow = await trx
       .selectFrom("jobs")
-      .select(["id", "payment_status"])
+      .select([
+        "id",
+        "status",
+        "payment_status",
+        "worker_cash_confirmed_at",
+        "cash_dispute_reason",
+      ])
       .where("id", "=", params.payment.job_id)
       .forUpdate()
       .executeTakeFirst();
 
     if (!jobRow) {
-      return "SKIPPED" as const;
+      return { state: "SKIPPED" as const };
     }
 
     const currentPayment = await trx
@@ -317,32 +322,58 @@ async function settleConfirmedSafeDealPayment(params: {
       currentPayment.status === "PAID" ||
       currentPayment.status === "CAPTURED"
     ) {
-      return "ALREADY_SETTLED" as const;
+      return { state: "ALREADY_SETTLED" as const };
     }
 
-    if (
+    const isUnpaidCashDispute =
+      jobRow.payment_status === "DISPUTED" &&
+      Boolean(
+        jobRow.cash_dispute_reason?.startsWith("[WORKER_REPORTS_UNPAID]"),
+      ) &&
+      !jobRow.worker_cash_confirmed_at;
+
+    const isAlreadySettledOnJob = Boolean(
       jobRow.payment_status &&
       SETTLED_JOB_PAYMENT_STATUSES.includes(
         jobRow.payment_status as PaymentStatus,
-      )
-    ) {
-      // Mark once so webhook retries do not spam admins
-      if (currentPayment.error_code === "DUPLICATE_CAPTURE") {
-        return "ALREADY_SETTLED" as const;
+      ),
+    );
+
+    const hasConflictingCashOrDispute =
+      Boolean(jobRow.worker_cash_confirmed_at) ||
+      (jobRow.payment_status === "DISPUTED" && !isUnpaidCashDispute);
+
+    // Block double-charge or cash+card overlap; flag once so webhook retries do not spam admins
+    if (isAlreadySettledOnJob || hasConflictingCashOrDispute) {
+      const conflictCode = isAlreadySettledOnJob
+        ? "DUPLICATE_CAPTURE"
+        : "CONFLICTING_CAPTURE";
+
+      if (currentPayment.error_code === conflictCode) {
+        return { state: "ALREADY_SETTLED" as const };
       }
+
+      const conflictMessage = isAlreadySettledOnJob
+        ? "Duplicate CONFIRMED capture received for an already-settled job"
+        : jobRow.worker_cash_confirmed_at
+          ? "Card CONFIRMED capture received after worker already confirmed cash receipt"
+          : "Card CONFIRMED capture received while a non-unpaid payment dispute is open";
 
       await trx
         .updateTable("payments")
         .set({
-          error_code: "DUPLICATE_CAPTURE",
-          error_message:
-            "Duplicate CONFIRMED capture received for an already-settled job",
+          error_code: conflictCode,
+          error_message: conflictMessage,
           updated_at: now,
         })
         .where("id", "=", params.payment.id)
         .execute();
 
-      return "DUPLICATE_JOB_CAPTURE" as const;
+      return {
+        state: "CONFLICT_REQUIRES_REFUND" as const,
+        conflictCode,
+        conflictMessage,
+      };
     }
 
     await trx
@@ -350,6 +381,8 @@ async function settleConfirmedSafeDealPayment(params: {
       .set({
         status: "PAID",
         deal_id: params.dealId,
+        error_code: null,
+        error_message: null,
         updated_at: now,
       })
       .where("id", "=", params.payment.id)
@@ -358,6 +391,9 @@ async function settleConfirmedSafeDealPayment(params: {
     await trx
       .updateTable("jobs")
       .set({
+        ...(isUnpaidCashDispute
+          ? { status: "COMPLETED", cash_dispute_reason: null }
+          : {}),
         payment_status: "PAID",
         payment_method: "CARD",
         updated_at: now,
@@ -365,35 +401,58 @@ async function settleConfirmedSafeDealPayment(params: {
       .where("id", "=", params.payment.job_id)
       .execute();
 
-    return "SETTLED" as const;
+    return {
+      state: "SETTLED" as const,
+      resolvedUnpaidDispute: isUnpaidCashDispute,
+      previousDisputeReason: jobRow.cash_dispute_reason ?? null,
+    };
   });
 
-  if (transition === "DUPLICATE_JOB_CAPTURE") {
+  if (transition.state === "CONFLICT_REQUIRES_REFUND") {
     params.log.error(
       {
         paymentId: params.payment.id,
         jobId: params.payment.job_id,
         providerTxId: params.providerTxId,
+        conflictCode: transition.conflictCode,
       },
-      "Duplicate CONFIRMED capture received for an already-settled job (requires refund)",
+      `${transition.conflictMessage} (requires manual refund)`,
     );
-    await notifyAdmins({
-      title: "Повторная оплата по заказу — требуется возврат",
-      body: `По заказу #${params.payment.job_id.slice(0, 8)} поступила повторная оплата (${params.payment.amount} ₽, Tx ${params.providerTxId}).`,
-      type: "ALERT",
-      data: {
-        jobId: params.payment.job_id,
+
+    await Promise.allSettled([
+      logAuditEvent("PAYMENT_CAPTURE_CONFLICT", {
         paymentId: params.payment.id,
+        jobId: params.payment.job_id,
         providerTxId: params.providerTxId,
-      },
-    }).catch(() => {});
+        amountRub: params.payment.amount,
+        conflictCode: transition.conflictCode,
+        conflictMessage: transition.conflictMessage,
+        timestamp: new Date().toISOString(),
+      }),
+      notifyAdmins({
+        title:
+          transition.conflictCode === "DUPLICATE_CAPTURE"
+            ? "Повторная оплата по заказу — требуется возврат"
+            : "Конфликт оплаты картой и наличных — требуется возврат",
+        body: `По заказу #${params.payment.job_id.slice(0, 8)} поступила оплата картой (${params.payment.amount} ₽, Tx ${params.providerTxId}), но заказ уже оплачен или находится в споре.`,
+        type: "ALERT",
+        data: {
+          jobId: params.payment.job_id,
+          paymentId: params.payment.id,
+          providerTxId: params.providerTxId,
+          conflictCode: transition.conflictCode,
+        },
+      }),
+    ]);
+
     return { settled: false };
   }
 
-  if (transition !== "SETTLED") {
+  if (transition.state !== "SETTLED") {
     return { settled: false };
   }
 
+  // Record immutable capture & commission ledger entries (idempotent)
   await Promise.all([
     recordLedgerEntry({
       paymentId: params.payment.id,
@@ -402,7 +461,10 @@ async function settleConfirmedSafeDealPayment(params: {
       status: "CONFIRMED",
       providerTxId: params.providerTxId,
       idempotencyKey: `capture_${params.providerTxId}`,
-      metadata: { dealId: params.dealId },
+      metadata: {
+        dealId: params.dealId,
+        resolvedUnpaidDispute: transition.resolvedUnpaidDispute,
+      },
     }),
     recordLedgerEntry({
       paymentId: params.payment.id,
@@ -413,21 +475,72 @@ async function settleConfirmedSafeDealPayment(params: {
       idempotencyKey: `commission_${params.providerTxId}`,
       metadata: { commissionRateBps: params.payment.commission_rate_bps },
     }),
-  ]);
+  ]).catch((ledgerErr: unknown) => {
+    params.log.error(
+      ledgerErr,
+      "Failed to write Safe Deal capture/commission ledger entries",
+    );
+  });
 
-  await invalidatePaymentJobCaches(
-    params.payment.customer_id,
-    params.payment.worker_id,
-  );
+  // Post-commit cache invalidation, audit log, and participant notifications (non-blocking on failure)
+  const postCommitTasks: Promise<unknown>[] = [
+    invalidatePaymentJobCaches(
+      params.payment.customer_id,
+      params.payment.worker_id,
+    ),
+    notifyUser({
+      userId: params.payment.customer_id,
+      appContext: "CUSTOMER",
+      title: transition.resolvedUnpaidDispute
+        ? "Спор закрыт — оплата получена"
+        : "Оплата получена",
+      body: transition.resolvedUnpaidDispute
+        ? "Оплата заказа картой подтверждена, спор об оплате наличными закрыт автоматически."
+        : "Оплата заказа через Безопасную сделку успешно подтверждена.",
+      type: "INFO",
+      data: { jobId: params.payment.job_id, type: "PAYMENT" },
+    }),
+  ];
 
-  await notifyUser({
-    userId: params.payment.customer_id,
-    appContext: "CUSTOMER",
-    title: "Оплата получена",
-    body: "Оплата заказа через Безопасную сделку успешно подтверждена.",
-    type: "INFO",
-    data: { jobId: params.payment.job_id, type: "PAYMENT" },
-  }).catch(() => {});
+  if (transition.resolvedUnpaidDispute) {
+    postCommitTasks.push(
+      logAuditEvent("UNPAID_CASH_DISPUTE_RESOLVED_BY_CARD", {
+        jobId: params.payment.job_id,
+        paymentId: params.payment.id,
+        providerTxId: params.providerTxId,
+        customerId: params.payment.customer_id,
+        workerId: params.payment.worker_id,
+        amountRub: params.payment.amount,
+        previousDisputeReason: transition.previousDisputeReason,
+        timestamp: new Date().toISOString(),
+      }),
+      notifyAdmins({
+        title: "Спор по неоплате закрыт картой",
+        body: `Клиент оплатил заказ #${params.payment.job_id.slice(0, 8)} картой (${params.payment.amount} ₽). Спор о неоплате наличных закрыт автоматически.`,
+        type: "INFO",
+        data: { jobId: params.payment.job_id, paymentId: params.payment.id },
+      }),
+    );
+
+    if (params.payment.worker_id) {
+      postCommitTasks.push(
+        notifyUser({
+          userId: params.payment.worker_id,
+          appContext: "WORKER",
+          title: "Клиент оплатил заказ картой",
+          body: `Заказ #${params.payment.job_id.slice(0, 8)} оплачен картой (${params.payment.amount} ₽). Спор о неоплате закрыт, выплата поставлена в обработку.`,
+          type: "INFO",
+          data: {
+            jobId: params.payment.job_id,
+            paymentId: params.payment.id,
+            type: "PAYMENT",
+          },
+        }),
+      );
+    }
+  }
+
+  await Promise.allSettled(postCommitTasks);
 
   // Unlock optional two-sided review prompts (non-blocking)
   void (async () => {
@@ -496,7 +609,6 @@ async function settleConfirmedSafeDealPayment(params: {
 
   return { settled: true };
 }
-
 // ========================================================
 // ROUTES
 // ========================================================
@@ -751,7 +863,9 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
               "jobs.status",
               "jobs.payment_status",
               "jobs.worker_cash_confirmed_at",
+              "jobs.cash_dispute_reason",
               "jobs.budget",
+              "jobs.total_amount_kopeks",
               "jobs.description",
               "jobs.worker_id",
               "c.email as customer_email",
@@ -780,10 +894,17 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
               .send({ error: "Нельзя оплатить собственный заказ" });
           }
 
+          const isUnpaidCashDispute =
+            job.payment_status === "DISPUTED" &&
+            Boolean(
+              job.cash_dispute_reason?.startsWith("[WORKER_REPORTS_UNPAID]"),
+            ) &&
+            !job.worker_cash_confirmed_at;
+
           if (job.status !== "COMPLETED") {
             return reply.status(400).send({
               error:
-                "Payment can only be initiated after the worker completes the job",
+                "Оплата доступна только после завершения работы исполнителем",
             });
           }
 
@@ -793,7 +914,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
               job.payment_status as PaymentStatus,
             )
           ) {
-            return reply.status(400).send({ error: "Job is already paid" });
+            return reply.status(400).send({ error: "Заказ уже оплачен" });
           }
 
           if (job.worker_cash_confirmed_at) {
@@ -803,7 +924,40 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
             });
           }
 
-          const budgetRub = Number(job.budget);
+          // Allow self-resolution via card ONLY when worker reported non-payment;
+          // block all other payment disputes so customer cannot double-pay during arbitration.
+          if (job.payment_status === "DISPUTED" && !isUnpaidCashDispute) {
+            return reply.status(409).send({
+              error:
+                "По оплате этого заказа открыт спор. Дождитесь решения администратора.",
+            });
+          }
+
+          // Block initiating a duplicate card attempt if an AUTHORIZED/PAID charge already exists
+          const activeCardPayment = await db
+            .selectFrom("payments")
+            .select(["id", "status"])
+            .where("job_id", "=", job.id)
+            .where("status", "in", [
+              "AUTHORIZED",
+              "PAID",
+              "CAPTURED",
+              "PARTIALLY_REFUNDED",
+            ])
+            .executeTakeFirst();
+
+          if (activeCardPayment) {
+            return reply.status(409).send({
+              error: "Оплата по карте уже обрабатывается или завершена.",
+            });
+          }
+
+          const totalKopeks =
+            Number(job.total_amount_kopeks) > 0
+              ? Number(job.total_amount_kopeks)
+              : Math.round(Number(job.budget) * 100);
+          const budgetRub = totalKopeks / 100;
+
           if (!Number.isFinite(budgetRub) || budgetRub <= 0) {
             return reply
               .status(400)
@@ -927,7 +1081,7 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
                 );
 
               if (chargeRes.Status === "CONFIRMED") {
-                await settleConfirmedSafeDealPayment({
+                const settled = await settleConfirmedSafeDealPayment({
                   payment: insertedPayment,
                   providerTxId,
                   paidAmountKopeks: split.totalKopecks,
@@ -935,12 +1089,19 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
                   log: req.log,
                 });
 
-                return reply.status(200).send({
-                  status: "CONFIRMED",
-                  requiresBrowserRedirect: false,
-                  paymentUrl: null,
-                  paymentId: providerTxId,
-                  dealId,
+                if (settled.settled) {
+                  return reply.status(200).send({
+                    status: "CONFIRMED",
+                    requiresBrowserRedirect: false,
+                    paymentUrl: null,
+                    paymentId: providerTxId,
+                    dealId,
+                  });
+                }
+
+                return reply.status(409).send({
+                  error:
+                    "Оплата уже была зафиксирована другим запросом. Обновите экран заказа.",
                 });
               }
             } catch (chargeErr: unknown) {
@@ -968,7 +1129,6 @@ export default async function paymentRoutes(fastify: FastifyInstance) {
         }
       },
     );
-
     // POST /api/payments/b2b/invoice
     customerPaymentRoutes.post(
       "/b2b/invoice",

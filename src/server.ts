@@ -30,6 +30,7 @@ import paymentRoutes from "./routes/payments.js";
 import userRoutes from "./routes/user.js";
 import workerRoutes from "./routes/worker.js";
 import reviewRoutes from "./routes/reviews.js";
+import cleaningPackageRoutes from "./routes/cleaning-packages.js";
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 const { host, port } = config;
@@ -130,6 +131,9 @@ async function buildServer() {
   await fastify.register(cashWalletRoutes, { prefix: "/api" });
   await fastify.register(adminFCMBroadcastRoutes, { prefix: "/api" });
   await fastify.register(reviewRoutes, { prefix: "/api/reviews" });
+  await fastify.register(cleaningPackageRoutes, {
+    prefix: "/api/cleaning-packages",
+  });
 
   // 6. Health Check Route (verifies PostgreSQL & Redis)
   fastify.get("/api/health", async (_request, reply) => {

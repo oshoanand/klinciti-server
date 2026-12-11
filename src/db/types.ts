@@ -13,6 +13,42 @@ export type BigIntColumn = ColumnType<
   number | string | bigint
 >;
 
+/** Nullable PostgreSQL BIGINT: returned as string | null by `pg`, accepts number/string/bigint/null on write */
+export type NullableBigIntColumn = ColumnType<
+  string | null,
+  number | string | bigint | null | undefined,
+  number | string | bigint | null
+>;
+
+export type NullableColumn<T> = ColumnType<
+  T | null,
+  T | null | undefined,
+  T | null
+>;
+
+export type DateColumn = ColumnType<
+  Date | string,
+  Date | string,
+  Date | string
+>;
+
+export type Timestamp = ColumnType<
+  Date | string,
+  Date | string | undefined,
+  Date | string
+>;
+
+export type NullableTimestamp = ColumnType<
+  Date | string | null,
+  Date | string | null | undefined,
+  Date | string | null
+>;
+
+export type NumericColumn = ColumnType<
+  string,
+  string | number,
+  string | number
+>;
 export interface JobClientMeta {
   platform: "android" | "ios" | "web" | "unknown";
   model?: string;
@@ -38,29 +74,6 @@ export type JsonValue = JsonPrimitive | JsonObject | JsonArray;
 export type Json = JsonValue;
 
 // Allows omitting nullable columns on INSERT while keeping `T | null` on SELECT/UPDATE
-export type NullableColumn<T> = ColumnType<
-  T | null,
-  T | null | undefined,
-  T | null
->;
-
-export type Timestamp = ColumnType<
-  Date | string,
-  Date | string | undefined,
-  Date | string
->;
-
-export type NullableTimestamp = ColumnType<
-  Date | string | null,
-  Date | string | null | undefined,
-  Date | string | null
->;
-
-export type NumericColumn = ColumnType<
-  string,
-  string | number,
-  string | number
->;
 
 export type UserRole = "ADMINISTRATOR" | "CUSTOMER" | "WORKER" | "SUPPORT";
 export type AppContext = "CUSTOMER" | "WORKER" | "ADMINISTRATOR";
@@ -194,6 +207,48 @@ export type CardRoleContext = "CUSTOMER" | "WORKER";
 
 export type LegalEntityType = "IP" | "OOO";
 
+export type CleaningPackagePeriodType = "WEEKLY" | "MONTHLY";
+
+export type CleaningOrderStatus =
+  | "PENDING_PAYMENT"
+  | "ACTIVE"
+  | "COMPLETED"
+  | "PARTIALLY_REFUNDED"
+  | "CANCELLED"
+  | "PAYMENT_FAILED";
+
+export type RosterVisitStatus =
+  | "SCHEDULED"
+  | "ASSIGNED"
+  | "IN_PROGRESS"
+  | "AWAITING_APPROVAL"
+  | "COMPLETED"
+  | "DISPUTED"
+  | "CANCELLED"
+  | "REFUNDED";
+
+export type RosterVisitPayoutStatus =
+  | "PENDING"
+  | "AWAITING_CARD"
+  | "PROCESSING"
+  | "PAID_OUT"
+  | "FAILED"
+  | "CANCELLED";
+
+export type RosterNotificationRecipientRole = "CUSTOMER" | "WORKER" | "ADMIN";
+
+export interface CleaningScopeItem {
+  code: string;
+  label: string;
+  visitNumbers?: number[];
+}
+
+export interface RosterChecklistItem {
+  code: string;
+  label: string;
+  completed: boolean;
+}
+
 export interface GarbageDisposerDatabase {
   users: UsersTable;
   customers: CustomerProfileTable;
@@ -242,6 +297,12 @@ export interface GarbageDisposerDatabase {
   worker_wallets: WorkerWalletsTable;
   worker_wallet_ledger: WorkerWalletLedgerTable;
   system_settings: SystemSettingsTable;
+
+  // Prepaid Multi-Visit Cleaning Packages & Rosters
+  cleaning_packages: CleaningPackagesTable;
+  customer_cleaning_orders: CustomerCleaningOrdersTable;
+  cleaning_roster_visits: CleaningRosterVisitsTable;
+  roster_notification_logs: RosterNotificationLogsTable;
 }
 
 export type Database = GarbageDisposerDatabase;
@@ -838,6 +899,168 @@ export interface SystemSettingsTable {
 }
 
 // ========================================================
+// PREPAID CLEANING PACKAGES & ROSTERS
+// ========================================================
+
+export interface CleaningPackagesTable {
+  id: Generated<string>;
+  category_id: string;
+  city: NullableColumn<string>;
+
+  name: string;
+  description: NullableColumn<string>;
+  badge_text: NullableColumn<string>;
+
+  period_type: CleaningPackagePeriodType;
+  period_days: number;
+  total_visits: number;
+
+  base_price_kopeks: BigIntColumn;
+  discounted_price_kopeks: BigIntColumn;
+  commission_bps: Generated<number>;
+
+  service_scope: ColumnType<
+    CleaningScopeItem[],
+    CleaningScopeItem[] | string | undefined,
+    CleaningScopeItem[] | string
+  >;
+  default_weekdays: ColumnType<number[], number[] | undefined, number[]>;
+  allowed_time_slots: ColumnType<string[], string[] | undefined, string[]>;
+
+  reschedule_cutoff_hours: Generated<number>;
+  max_reschedules: Generated<number>;
+  auto_accept_hours: Generated<number>;
+  sla_unassigned_alert_hours: Generated<number>;
+
+  version: Generated<number>;
+  idempotency_key: NullableColumn<string>;
+
+  is_featured: Generated<boolean>;
+  is_active: Generated<boolean>;
+  sort_order: Generated<number>;
+
+  created_by: NullableColumn<string>;
+  updated_by: NullableColumn<string>;
+  created_at: Generated<Timestamp>;
+  updated_at: Timestamp;
+}
+
+export interface CustomerCleaningOrdersTable {
+  id: Generated<string>;
+  package_id: string;
+  customer_id: string;
+  preferred_worker_id: NullableColumn<string>;
+
+  /** Enforced CARD-only at DB CHECK constraint level */
+  payment_method: ColumnType<"CARD", "CARD" | undefined, "CARD">;
+  status: ColumnType<
+    CleaningOrderStatus,
+    CleaningOrderStatus | undefined,
+    CleaningOrderStatus
+  >;
+
+  order_id: string;
+  tbank_payment_id: NullableColumn<string>;
+  tbank_deal_id: NullableColumn<string>;
+  payment_url: NullableColumn<string>;
+  saved_card_id: NullableColumn<string>;
+  idempotency_key: string;
+
+  package_name: string;
+  period_type: CleaningPackagePeriodType;
+  total_visits: number;
+  base_price_kopeks: BigIntColumn;
+  paid_amount_kopeks: BigIntColumn;
+  total_commission_kopeks: BigIntColumn;
+  total_worker_pool_kopeks: BigIntColumn;
+  commission_bps: number;
+  refunded_amount_kopeks: BigIntDefaultColumn;
+
+  city: string;
+  pickup_address: string;
+  customer_notes: NullableColumn<string>;
+  selected_weekdays: number[];
+  preferred_time_slot: string;
+  start_date: DateColumn;
+  valid_until: DateColumn;
+  reschedule_cutoff_hours: number;
+  max_reschedules: number;
+  auto_accept_hours: number;
+
+  paid_at: NullableTimestamp;
+  roster_generated_at: NullableTimestamp;
+  deal_closed_at: NullableTimestamp;
+  cancelled_at: NullableTimestamp;
+  cancel_reason: NullableColumn<string>;
+
+  created_at: Generated<Timestamp>;
+  updated_at: Timestamp;
+}
+
+export interface CleaningRosterVisitsTable {
+  id: Generated<string>;
+  cleaning_order_id: string;
+  visit_number: number;
+
+  scheduled_date: DateColumn;
+  time_slot: string;
+  scheduled_start_at: Timestamp;
+
+  service_checklist: ColumnType<
+    RosterChecklistItem[],
+    RosterChecklistItem[] | string | undefined,
+    RosterChecklistItem[] | string
+  >;
+
+  worker_id: NullableColumn<string>;
+  job_id: NullableColumn<string>;
+
+  status: ColumnType<
+    RosterVisitStatus,
+    RosterVisitStatus | undefined,
+    RosterVisitStatus
+  >;
+
+  gross_kopeks: BigIntColumn;
+  commission_kopeks: BigIntColumn;
+  worker_net_kopeks: BigIntColumn;
+
+  payout_status: ColumnType<
+    RosterVisitPayoutStatus,
+    RosterVisitPayoutStatus | undefined,
+    RosterVisitPayoutStatus
+  >;
+  payout_tx_id: NullableColumn<string>;
+  is_final_deal_payout: Generated<boolean>;
+  debt_offset_kopeks: BigIntDefaultColumn;
+  actual_payout_kopeks: NullableBigIntColumn;
+  payout_attempt_count: Generated<number>;
+  error_code: NullableColumn<string>;
+  error_message: NullableColumn<string>;
+
+  completion_photos: NullableColumn<string[]>;
+  completion_comment: NullableColumn<string>;
+  completed_at: NullableTimestamp;
+  customer_accepted_at: NullableTimestamp;
+  dispute_reason: NullableColumn<string>;
+  reschedule_count: Generated<number>;
+
+  created_at: Generated<Timestamp>;
+  updated_at: Timestamp;
+}
+
+export interface RosterNotificationLogsTable {
+  id: Generated<string>;
+  cleaning_order_id: string;
+  visit_id: NullableColumn<string>;
+  recipient_role: RosterNotificationRecipientRole;
+  recipient_user_id: NullableColumn<string>;
+  event_type: string;
+  dedupe_key: string;
+  sent_at: Generated<Timestamp>;
+}
+
+// ========================================================
 // CONVENIENCE ENTITY TYPES
 // ========================================================
 export type User = Selectable<UsersTable>;
@@ -895,3 +1118,19 @@ export type NewWorkerWalletLedgerEntry = Insertable<WorkerWalletLedgerTable>;
 export type WorkerWalletTopup = Selectable<WorkerWalletTopupsTable>;
 export type NewWorkerWalletTopup = Insertable<WorkerWalletTopupsTable>;
 export type WorkerWalletTopupUpdate = Updateable<WorkerWalletTopupsTable>;
+
+export type CleaningPackage = Selectable<CleaningPackagesTable>;
+export type NewCleaningPackage = Insertable<CleaningPackagesTable>;
+export type CleaningPackageUpdate = Updateable<CleaningPackagesTable>;
+
+export type CustomerCleaningOrder = Selectable<CustomerCleaningOrdersTable>;
+export type NewCustomerCleaningOrder = Insertable<CustomerCleaningOrdersTable>;
+export type CustomerCleaningOrderUpdate =
+  Updateable<CustomerCleaningOrdersTable>;
+
+export type CleaningRosterVisit = Selectable<CleaningRosterVisitsTable>;
+export type NewCleaningRosterVisit = Insertable<CleaningRosterVisitsTable>;
+export type CleaningRosterVisitUpdate = Updateable<CleaningRosterVisitsTable>;
+
+export type RosterNotificationLog = Selectable<RosterNotificationLogsTable>;
+export type NewRosterNotificationLog = Insertable<RosterNotificationLogsTable>;
